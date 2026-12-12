@@ -4635,7 +4635,7 @@ impl Window {
             {
                 let viewport_size = self.viewport_size;
                 let scale_factor = self.scale_factor();
-                if self.debug_frame_overlay.mode() != DebugFrameOverlayMode::Off {
+                if self.debug_frame_overlay.is_enabled() {
                     present_damage = None;
                     commit_damage = None;
                 }
