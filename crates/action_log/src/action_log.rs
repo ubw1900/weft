@@ -1,0 +1,5407 @@
+use anyhow::{Context as _, Result};
+use buffer_diff::BufferDiff;
+use collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use fs::{MTime, RemoveOptions};
+use futures::{FutureExt, StreamExt, channel::mpsc};
+use gpui::{
+    App, AppContext, AsyncApp, Context, Entity, SharedString, Subscription, Task, WeakEntity,
+};
+use language::{Anchor, Buffer, BufferEvent, LineEnding, Point, ToOffset, ToPoint};
+use project::{Project, ProjectItem, ProjectPath, lsp_store::OpenLspBufferHandle};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    cmp,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use text::{Edit, Patch, Rope};
+use util::{RangeExt, ResultExt as _, rel_path::RelPath};
+
+pub const MAX_SNAPSHOT_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_STORE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotContent {
+    Recorded(String),
+    Unrecorded,
+}
+
+/// Pre-change content passed into `ActionLog` for `write_file` / file creation tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingFileSnapshot<'a> {
+    /// File did not exist before the write; rejecting it may safely delete the new file.
+    NotExisted,
+    /// File already existed and its exact original UTF-8 text was captured.
+    Recorded(&'a str),
+    /// File already existed, but its original content was not captured (e.g., binary or >8 MiB).
+    /// Rejecting or checkpoint rollback must NOT delete the file.
+    Unrecorded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedFileStatus {
+    Modified {
+        base: SnapshotContent,
+    },
+    Created {
+        existing_base: Option<SnapshotContent>,
+    },
+    Deleted {
+        base: SnapshotContent,
+    },
+}
+
+impl TrackedFileStatus {
+    fn recorded_hash(&self) -> Option<&str> {
+        match self {
+            Self::Modified {
+                base: SnapshotContent::Recorded(hash),
+            }
+            | Self::Created {
+                existing_base: Some(SnapshotContent::Recorded(hash)),
+            }
+            | Self::Deleted {
+                base: SnapshotContent::Recorded(hash),
+            } => Some(hash.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackedFile {
+    pub abs_path: PathBuf,
+    pub project_path: Option<ProjectPath>,
+    pub status: TrackedFileStatus,
+    pub diff_stats: DiffStats,
+    pub last_written_hash: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ChangedFileSource {
+    Disk {
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+    },
+    Buffer {
+        buffer: Entity<Buffer>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ChangedFileSummary {
+    pub source: ChangedFileSource,
+    pub abs_path: Option<PathBuf>,
+    pub project_path: Option<ProjectPath>,
+    pub rel_path: Option<Arc<RelPath>>,
+    pub diff_stats: DiffStats,
+    pub is_deleted: bool,
+}
+
+impl ChangedFileSummary {
+    pub fn sort_key(&self) -> String {
+        if let Some(rel_path) = &self.rel_path {
+            rel_path.as_unix_str().to_string()
+        } else if let Some(abs_path) = &self.abs_path {
+            abs_path.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Guard holding an active on-demand review session (e.g., an open `AgentDiffPane`).
+/// Dropping the last guard releases all on-demand review buffers from `ActionLog`.
+pub struct ReviewSessionGuard {
+    action_log: WeakEntity<ActionLog>,
+    async_app: AsyncApp,
+}
+
+impl Drop for ReviewSessionGuard {
+    fn drop(&mut self) {
+        let action_log = self.action_log.clone();
+        let async_app = self.async_app.clone();
+        async_app
+            .spawn(async move |cx| {
+                action_log
+                    .update(cx, |action_log, cx| {
+                        action_log.release_review_session(cx);
+                    })
+                    .ok();
+            })
+            .detach();
+    }
+}
+
+/// Stores undo information for a single disk-tracked file's rejected edits.
+#[derive(Clone, Debug)]
+pub struct PerFileUndo {
+    pub abs_path: PathBuf,
+    pub project_path: Option<ProjectPath>,
+    pub content_to_restore: Option<Arc<str>>,
+    pub status: TrackedFileStatus,
+    pub diff_stats: DiffStats,
+    pub last_written_hash: Option<String>,
+}
+
+/// Stores undo information for a single buffer's rejected edits
+#[derive(Clone)]
+pub struct PerBufferUndo {
+    pub buffer: WeakEntity<Buffer>,
+    pub edits_to_restore: Vec<(Range<Anchor>, String)>,
+    pub status: UndoBufferStatus,
+}
+
+/// Tracks the buffer status for undo purposes
+#[derive(Clone, Debug)]
+pub enum UndoBufferStatus {
+    Modified,
+    /// Buffer was created by the agent.
+    /// - `had_existing_content: true` - Agent overwrote an existing file. On reject, the
+    ///   original content was restored. Undo is supported: we restore the agent's content.
+    /// - `had_existing_content: false` - Agent created a new file that didn't exist before.
+    ///   On reject, the file was deleted. Undo is NOT currently supported (would require
+    ///   recreating the file). Future TODO.
+    Created {
+        had_existing_content: bool,
+    },
+}
+
+/// Stores undo information for the most recent reject operation
+#[derive(Clone, Default)]
+pub struct LastRejectUndo {
+    /// Per-buffer undo information (for live tracked buffers and on-demand hunk rejects)
+    pub buffers: Vec<PerBufferUndo>,
+    /// Per-file undo information (for disk-tracked files)
+    pub files: Vec<PerFileUndo>,
+}
+
+/// Contents of the files the agent changed during one user turn, as they were
+/// before the turn started.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// The user message that started the turn.
+    pub id: SharedString,
+    /// Absolute path and the sha256 of its original content in the checkpoint
+    /// blob store; `None` means the file did not exist before the turn.
+    pub files: Vec<(PathBuf, Option<String>)>,
+}
+
+/// Tracks actions performed by tools in a thread
+pub struct ActionLog {
+    /// Buffers that we want to notify the model about when they change.
+    tracked_buffers: BTreeMap<Entity<Buffer>, TrackedBuffer>,
+    /// Disk-tracked files modified/created/deleted by agent tools without holding resident buffers.
+    tracked_files: BTreeMap<PathBuf, TrackedFile>,
+    /// On-demand review buffers loaded only while an active review view is open.
+    review_buffers: HashMap<PathBuf, Entity<Buffer>>,
+    /// Paths currently being materialized into on-demand review buffers (deduplicates concurrent calls).
+    review_preparing: HashSet<PathBuf>,
+    /// Paths whose on-demand review buffer failed to open (e.g. deleted or binary files),
+    /// prevented from triggering repeated prepare attempts until the file changes again.
+    review_prepare_failed: HashSet<PathBuf>,
+    /// Number of active on-demand review sessions (e.g., open `AgentDiffPane` instances).
+    review_session_count: usize,
+    /// The project this action log is associated with
+    project: Entity<Project>,
+    /// An action log to forward all public methods to
+    /// Useful in cases like subagents, where we want to track individual diffs for this subagent,
+    /// but also want to associate the reads/writes with a parent review experience
+    linked_action_log: Option<Entity<ActionLog>>,
+    /// Stores undo information for the most recent reject operation
+    last_reject_undo: Option<LastRejectUndo>,
+    /// Tracks the last time files were read by the agent, to detect external modifications
+    file_read_times: HashMap<PathBuf, MTime>,
+    /// One checkpoint per user turn, oldest first.
+    checkpoints: Vec<Arc<Checkpoint>>,
+    /// Original file contents referenced by `checkpoints` and `tracked_files`, deduplicated by sha256.
+    checkpoint_blobs: HashMap<String, Arc<str>>,
+    /// Insertion order of blobs for bounded-memory eviction.
+    blob_order: VecDeque<String>,
+    /// Total byte size of blobs currently stored in `checkpoint_blobs`.
+    total_blob_bytes: usize,
+    /// Maximum total bytes allowed in `checkpoint_blobs`.
+    blob_budget_bytes: usize,
+    /// Pre-edit contents of files read via live buffer tracking during the current turn.
+    checkpoint_candidates: HashMap<PathBuf, Option<Rope>>,
+}
+
+impl ActionLog {
+    /// Creates a new, empty action log associated with the given project.
+    pub fn new(project: Entity<Project>) -> Self {
+        Self {
+            tracked_buffers: BTreeMap::default(),
+            tracked_files: BTreeMap::default(),
+            review_buffers: HashMap::default(),
+            review_preparing: HashSet::default(),
+            review_prepare_failed: HashSet::default(),
+            review_session_count: 0,
+            project,
+            linked_action_log: None,
+            last_reject_undo: None,
+            file_read_times: HashMap::default(),
+            checkpoints: Vec::new(),
+            checkpoint_blobs: HashMap::default(),
+            blob_order: VecDeque::new(),
+            total_blob_bytes: 0,
+            blob_budget_bytes: DEFAULT_STORE_BUDGET_BYTES,
+            checkpoint_candidates: HashMap::default(),
+        }
+    }
+
+    pub fn with_blob_budget_bytes(mut self, budget_bytes: usize) -> Self {
+        self.blob_budget_bytes = budget_bytes;
+        self
+    }
+
+    pub fn with_linked_action_log(mut self, linked_action_log: Entity<ActionLog>) -> Self {
+        self.linked_action_log = Some(linked_action_log);
+        self
+    }
+
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: Vec<Arc<Checkpoint>>,
+        checkpoint_blobs: HashMap<String, Arc<str>>,
+    ) -> Self {
+        let mut blob_order = VecDeque::with_capacity(checkpoint_blobs.len());
+        let mut total_blob_bytes = 0usize;
+        for (hash, content) in &checkpoint_blobs {
+            blob_order.push_back(hash.clone());
+            total_blob_bytes = total_blob_bytes.saturating_add(content.len());
+        }
+        self.checkpoints = checkpoints;
+        self.checkpoint_blobs = checkpoint_blobs;
+        self.blob_order = blob_order;
+        self.total_blob_bytes = total_blob_bytes;
+        self.prune_unreferenced_blobs();
+        self.evict_blobs_to_budget("");
+        self
+    }
+
+    pub fn checkpoints(&self) -> &[Arc<Checkpoint>] {
+        &self.checkpoints
+    }
+
+    pub fn checkpoint_blobs(&self) -> &HashMap<String, Arc<str>> {
+        &self.checkpoint_blobs
+    }
+
+    fn store_snapshot_content(&mut self, content: &str) -> SnapshotContent {
+        if content.len() > MAX_SNAPSHOT_FILE_BYTES {
+            return SnapshotContent::Unrecorded;
+        }
+        let hash = sha256_hex(content.as_bytes());
+        if !self.checkpoint_blobs.contains_key(&hash) {
+            let content_len = content.len();
+            self.checkpoint_blobs
+                .insert(hash.clone(), Arc::<str>::from(content));
+            self.blob_order.push_back(hash.clone());
+            self.total_blob_bytes = self.total_blob_bytes.saturating_add(content_len);
+            self.evict_blobs_to_budget(&hash);
+        }
+        SnapshotContent::Recorded(hash)
+    }
+
+    fn evict_blobs_to_budget(&mut self, protected_hash: &str) {
+        if self.total_blob_bytes <= self.blob_budget_bytes {
+            return;
+        }
+
+        let mut pinned = HashSet::default();
+        pinned.insert(protected_hash.to_string());
+        for tracked in self.tracked_files.values() {
+            if let Some(hash) = tracked.status.recorded_hash() {
+                pinned.insert(hash.to_string());
+            }
+        }
+        if let Some(undo) = &self.last_reject_undo {
+            for file in &undo.files {
+                if let Some(hash) = file.status.recorded_hash() {
+                    pinned.insert(hash.to_string());
+                }
+            }
+        }
+
+        let mut evicted_hashes = HashSet::default();
+        let mut remaining_order = VecDeque::with_capacity(self.blob_order.len());
+        while let Some(hash) = self.blob_order.pop_front() {
+            if self.total_blob_bytes <= self.blob_budget_bytes || pinned.contains(&hash) {
+                if self.checkpoint_blobs.contains_key(&hash) {
+                    remaining_order.push_back(hash);
+                }
+                continue;
+            }
+            if let Some(removed) = self.checkpoint_blobs.remove(&hash) {
+                self.total_blob_bytes = self.total_blob_bytes.saturating_sub(removed.len());
+                evicted_hashes.insert(hash);
+            }
+        }
+        self.blob_order = remaining_order;
+
+        // Remove evicted blob entries from checkpoints so `restore_checkpoint` never fails
+        // the entire turn when an old blob has been evicted under the 64 MiB budget.
+        if !evicted_hashes.is_empty() {
+            for checkpoint in &mut self.checkpoints {
+                let needs_prune = checkpoint.files.iter().any(|(_, hash)| {
+                    hash.as_deref()
+                        .is_some_and(|hash| evicted_hashes.contains(hash))
+                });
+                if needs_prune {
+                    Arc::make_mut(checkpoint).files.retain(|(_, hash)| {
+                        !hash
+                            .as_deref()
+                            .is_some_and(|hash| evicted_hashes.contains(hash))
+                    });
+                }
+            }
+        }
+    }
+
+    fn snapshot_text(&self, snapshot: &SnapshotContent) -> Option<Arc<str>> {
+        match snapshot {
+            SnapshotContent::Recorded(hash) => self.checkpoint_blobs.get(hash).cloned(),
+            SnapshotContent::Unrecorded => None,
+        }
+    }
+
+    fn prune_unreferenced_blobs(&mut self) {
+        let mut referenced = HashSet::default();
+        for checkpoint in &self.checkpoints {
+            for (_, hash) in &checkpoint.files {
+                if let Some(hash) = hash {
+                    referenced.insert(hash.clone());
+                }
+            }
+        }
+        for tracked in self.tracked_files.values() {
+            if let Some(hash) = tracked.status.recorded_hash() {
+                referenced.insert(hash.to_string());
+            }
+        }
+        if let Some(undo) = &self.last_reject_undo {
+            for file in &undo.files {
+                if let Some(hash) = file.status.recorded_hash() {
+                    referenced.insert(hash.to_string());
+                }
+            }
+        }
+        self.checkpoint_blobs
+            .retain(|hash, _| referenced.contains(hash));
+        self.blob_order
+            .retain(|hash| self.checkpoint_blobs.contains_key(hash));
+        self.total_blob_bytes = self.checkpoint_blobs.values().map(|s| s.len()).sum();
+    }
+
+    fn commit_disk_checkpoint(&mut self, abs_path: &Path, original_snapshot: Option<&SnapshotContent>) {
+        let Some(checkpoint) = self.checkpoints.last_mut() else {
+            return;
+        };
+        if checkpoint
+            .files
+            .iter()
+            .any(|(existing, _)| existing == abs_path)
+        {
+            return;
+        }
+        let hash = match original_snapshot {
+            None => None,
+            Some(SnapshotContent::Recorded(hash)) => Some(hash.clone()),
+            Some(SnapshotContent::Unrecorded) => return,
+        };
+        Arc::make_mut(checkpoint)
+            .files
+            .push((abs_path.to_path_buf(), hash));
+    }
+
+    /// Starts recording the original contents of files the agent changes for the
+    /// user message `id`. Calling it again for the same message is a no-op.
+    pub fn begin_checkpoint(&mut self, id: SharedString) {
+        if self
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == id)
+        {
+            return;
+        }
+        self.checkpoints.push(Arc::new(Checkpoint {
+            id,
+            files: Vec::new(),
+        }));
+        self.checkpoint_candidates.clear();
+    }
+
+    /// Files that `restore_checkpoint(id)` would rewrite or delete.
+    pub fn checkpoint_paths_since(&self, id: &SharedString) -> Vec<PathBuf> {
+        let Some(ix) = self
+            .checkpoints
+            .iter()
+            .position(|checkpoint| &checkpoint.id == id)
+        else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for (path, _) in self.checkpoints[ix..]
+            .iter()
+            .flat_map(|checkpoint| &checkpoint.files)
+        {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        paths
+    }
+
+    /// Restores every file changed since the user message `id` was sent to its
+    /// content before that message, and drops the checkpoints from `id` onward.
+    pub fn restore_checkpoint(
+        &mut self,
+        id: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(ix) = self
+            .checkpoints
+            .iter()
+            .position(|checkpoint| &checkpoint.id == id)
+        else {
+            return Task::ready(Ok(()));
+        };
+
+        // The earliest checkpoint holding a path has its content before message `id`.
+        let mut originals: HashMap<&PathBuf, &Option<String>> = HashMap::default();
+        for checkpoint in &self.checkpoints[ix..] {
+            for (path, hash) in &checkpoint.files {
+                originals.entry(path).or_insert(hash);
+            }
+        }
+        let mut restores = Vec::with_capacity(originals.len());
+        let mut missing_paths = Vec::new();
+        for (path, hash) in originals {
+            match hash {
+                Some(hash) => {
+                    if let Some(content) = self.checkpoint_blobs.get(hash).cloned() {
+                        restores.push((path.clone(), Some(content)));
+                    } else {
+                        missing_paths.push(path.clone());
+                    }
+                }
+                None => restores.push((path.clone(), None)),
+            }
+        }
+        if !missing_paths.is_empty() {
+            log::warn!(
+                "Skipping {} checkpoint entries whose snapshot blobs are unavailable: {:?}",
+                missing_paths.len(),
+                missing_paths
+            );
+        }
+
+        self.checkpoints.truncate(ix);
+        self.checkpoint_candidates.clear();
+        for (abs_path, _) in &restores {
+            self.tracked_files.remove(abs_path);
+            self.file_read_times.remove(abs_path);
+            self.review_preparing.remove(abs_path);
+            self.review_prepare_failed.remove(abs_path);
+            if let Some(buffer) = self.review_buffers.remove(abs_path) {
+                self.tracked_buffers.remove(&buffer);
+            }
+        }
+        self.prune_unreferenced_blobs();
+        cx.notify();
+
+        let project = self.project.clone();
+        let is_local = project.read(cx).is_local();
+        let fs = project.read(cx).fs().clone();
+
+        if is_local {
+            cx.background_spawn(async move {
+                for (abs_path, content) in restores {
+                    match content {
+                        Some(content) => {
+                            if let Some(parent) = abs_path.parent() {
+                                fs.create_dir(parent).await?;
+                            }
+                            fs.atomic_write(abs_path, content.to_string()).await?;
+                        }
+                        None => {
+                            if fs.metadata(&abs_path).await?.is_some() {
+                                fs.remove_file(
+                                    &abs_path,
+                                    RemoveOptions {
+                                        recursive: false,
+                                        ignore_if_not_exists: true,
+                                    },
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            cx.spawn(async move |_, cx| {
+                for (abs_path, content) in restores {
+                    let project_path = project
+                        .read_with(cx, |project, cx| project.find_project_path(&abs_path, cx))
+                        .with_context(|| format!("{} 不在项目中", abs_path.display()))?;
+                    match content {
+                        Some(content) => {
+                            let buffer = project
+                                .update(cx, |project, cx| project.open_buffer(project_path, cx))
+                                .await?;
+                            buffer.update(cx, |buffer, cx| buffer.set_text(content, cx));
+                            project
+                                .update(cx, |project, cx| project.save_buffer(buffer, cx))
+                                .await?;
+                        }
+                        None => {
+                            if let Some(delete) =
+                                project.update(cx, |project, cx| project.delete_file(project_path, cx))
+                            {
+                                delete.await?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Record that the agent read a file directly from disk without holding a Buffer.
+    pub fn record_file_read(&mut self, abs_path: PathBuf, mtime: Option<MTime>) {
+        if let Some(mtime) = mtime {
+            self.file_read_times.insert(abs_path, mtime);
+        }
+    }
+
+    /// Record that the agent edited a file directly on disk without holding a Buffer.
+    pub fn record_file_edited(
+        &mut self,
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+        before: Option<&str>,
+        after: &str,
+        mtime: Option<MTime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_file_edited_impl(abs_path, project_path, before, after, mtime, true, cx);
+    }
+
+    fn record_file_edited_impl(
+        &mut self,
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+        before: Option<&str>,
+        after: &str,
+        mtime: Option<MTime>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.record_file_edited_impl(
+                    abs_path.clone(),
+                    project_path.clone(),
+                    before,
+                    after,
+                    mtime,
+                    false,
+                    cx,
+                );
+            });
+        }
+        if record_file_read_time && let Some(mtime) = mtime {
+            self.file_read_times.insert(abs_path.clone(), mtime);
+        }
+        self.review_prepare_failed.remove(&abs_path);
+
+        let after_hash = sha256_hex(after.as_bytes());
+        if let Some(existing) = self.tracked_files.get_mut(&abs_path) {
+            if existing.project_path.is_none() {
+                existing.project_path = project_path;
+            }
+            let base_snapshot = match &existing.status {
+                TrackedFileStatus::Modified { base } => base.clone(),
+                TrackedFileStatus::Created {
+                    existing_base: Some(base),
+                } => base.clone(),
+                TrackedFileStatus::Created {
+                    existing_base: None,
+                } => {
+                    existing.diff_stats = compute_diff_stats("", after);
+                    existing.last_written_hash = Some(after_hash);
+                    cx.notify();
+                    return;
+                }
+                TrackedFileStatus::Deleted { base } => {
+                    let base = base.clone();
+                    existing.status = TrackedFileStatus::Modified { base: base.clone() };
+                    base
+                }
+            };
+            let base_text = self.snapshot_text(&base_snapshot);
+            let new_stats = base_text
+                .as_deref()
+                .map(|base| compute_diff_stats(base, after))
+                .unwrap_or_default();
+            let is_unchanged = base_text.as_deref().is_some_and(|base| base == after);
+            if is_unchanged {
+                self.tracked_files.remove(&abs_path);
+                if let Some(buffer) = self.review_buffers.remove(&abs_path) {
+                    self.tracked_buffers.remove(&buffer);
+                }
+                self.prune_unreferenced_blobs();
+            } else if let Some(existing) = self.tracked_files.get_mut(&abs_path) {
+                existing.diff_stats = new_stats;
+                existing.last_written_hash = Some(after_hash);
+            }
+            cx.notify();
+            return;
+        }
+
+        let base_snapshot = match before {
+            Some(before_text) => self.store_snapshot_content(before_text),
+            None => SnapshotContent::Unrecorded,
+        };
+        self.commit_disk_checkpoint(&abs_path, Some(&base_snapshot));
+
+        let diff_stats = before
+            .map(|before_text| compute_diff_stats(before_text, after))
+            .unwrap_or_default();
+        self.tracked_files.insert(
+            abs_path.clone(),
+            TrackedFile {
+                abs_path,
+                project_path,
+                status: TrackedFileStatus::Modified {
+                    base: base_snapshot,
+                },
+                diff_stats,
+                last_written_hash: Some(after_hash),
+            },
+        );
+        cx.notify();
+    }
+
+    /// Record that the agent created or overwrote a file directly on disk without holding a Buffer.
+    pub fn record_file_created(
+        &mut self,
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+        before: ExistingFileSnapshot<'_>,
+        after: &str,
+        mtime: Option<MTime>,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_file_created_impl(abs_path, project_path, before, after, mtime, true, cx);
+    }
+
+    fn record_file_created_impl(
+        &mut self,
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+        before: ExistingFileSnapshot<'_>,
+        after: &str,
+        mtime: Option<MTime>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.record_file_created_impl(
+                    abs_path.clone(),
+                    project_path.clone(),
+                    before,
+                    after,
+                    mtime,
+                    false,
+                    cx,
+                );
+            });
+        }
+        if record_file_read_time && let Some(mtime) = mtime {
+            self.file_read_times.insert(abs_path.clone(), mtime);
+        }
+        self.review_prepare_failed.remove(&abs_path);
+
+        let after_hash = sha256_hex(after.as_bytes());
+        if let Some(existing) = self.tracked_files.remove(&abs_path) {
+            let existing_base = match existing.status {
+                TrackedFileStatus::Created { existing_base } => existing_base,
+                TrackedFileStatus::Modified { base } | TrackedFileStatus::Deleted { base } => {
+                    Some(base)
+                }
+            };
+            let diff_stats = match &existing_base {
+                Some(snapshot) => self
+                    .snapshot_text(snapshot)
+                    .map(|base| compute_diff_stats(&base, after))
+                    .unwrap_or_default(),
+                None => compute_diff_stats("", after),
+            };
+            self.tracked_files.insert(
+                abs_path.clone(),
+                TrackedFile {
+                    abs_path,
+                    project_path: project_path.or(existing.project_path),
+                    status: TrackedFileStatus::Created { existing_base },
+                    diff_stats,
+                    last_written_hash: Some(after_hash),
+                },
+            );
+            cx.notify();
+            return;
+        }
+
+        let existing_base = match before {
+            ExistingFileSnapshot::NotExisted => None,
+            ExistingFileSnapshot::Recorded(before_text) => {
+                Some(self.store_snapshot_content(before_text))
+            }
+            ExistingFileSnapshot::Unrecorded => Some(SnapshotContent::Unrecorded),
+        };
+        self.commit_disk_checkpoint(&abs_path, existing_base.as_ref());
+
+        let diff_stats = match before {
+            ExistingFileSnapshot::Recorded(before_text) => compute_diff_stats(before_text, after),
+            ExistingFileSnapshot::NotExisted => compute_diff_stats("", after),
+            ExistingFileSnapshot::Unrecorded => DiffStats::default(),
+        };
+        self.tracked_files.insert(
+            abs_path.clone(),
+            TrackedFile {
+                abs_path,
+                project_path,
+                status: TrackedFileStatus::Created { existing_base },
+                diff_stats,
+                last_written_hash: Some(after_hash),
+            },
+        );
+        cx.notify();
+    }
+
+    /// Record that the agent deleted a file directly on disk without holding a Buffer.
+    pub fn record_file_deleted(
+        &mut self,
+        abs_path: PathBuf,
+        project_path: Option<ProjectPath>,
+        before: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| {
+                log.record_file_deleted(abs_path.clone(), project_path.clone(), before, cx);
+            });
+        }
+        self.file_read_times.remove(&abs_path);
+        self.review_prepare_failed.remove(&abs_path);
+
+        if let Some(existing) = self.tracked_files.remove(&abs_path) {
+            if let Some(buffer) = self.review_buffers.remove(&abs_path) {
+                self.tracked_buffers.remove(&buffer);
+            }
+            match existing.status {
+                TrackedFileStatus::Created {
+                    existing_base: None,
+                } => {
+                    self.prune_unreferenced_blobs();
+                    cx.notify();
+                    return;
+                }
+                TrackedFileStatus::Created {
+                    existing_base: Some(base),
+                }
+                | TrackedFileStatus::Modified { base }
+                | TrackedFileStatus::Deleted { base } => {
+                    let diff_stats = self
+                        .snapshot_text(&base)
+                        .map(|base_text| compute_diff_stats(&base_text, ""))
+                        .unwrap_or_default();
+                    self.tracked_files.insert(
+                        abs_path.clone(),
+                        TrackedFile {
+                            abs_path,
+                            project_path: project_path.or(existing.project_path),
+                            status: TrackedFileStatus::Deleted { base },
+                            diff_stats,
+                            last_written_hash: None,
+                        },
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let base_snapshot = match before {
+            Some(before_text) => self.store_snapshot_content(before_text),
+            None => SnapshotContent::Unrecorded,
+        };
+        self.commit_disk_checkpoint(&abs_path, Some(&base_snapshot));
+
+        let diff_stats = before
+            .map(|before_text| compute_diff_stats(before_text, ""))
+            .unwrap_or_default();
+        self.tracked_files.insert(
+            abs_path.clone(),
+            TrackedFile {
+                abs_path,
+                project_path,
+                status: TrackedFileStatus::Deleted {
+                    base: base_snapshot,
+                },
+                diff_stats,
+                last_written_hash: None,
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn tracked_files(&self) -> &BTreeMap<PathBuf, TrackedFile> {
+        &self.tracked_files
+    }
+
+    pub fn tracked_file(&self, abs_path: &Path) -> Option<&TrackedFile> {
+        self.tracked_files.get(abs_path)
+    }
+
+    /// Keep all unreviewed changes for a disk-tracked file without touching disk or opening a Buffer.
+    pub fn keep_file(&mut self, abs_path: &Path, cx: &mut Context<Self>) {
+        self.review_preparing.remove(abs_path);
+        self.review_prepare_failed.remove(abs_path);
+        let mut changed = self.tracked_files.remove(abs_path).is_some();
+        if let Some(buffer) = self.review_buffers.remove(abs_path) {
+            self.tracked_buffers.remove(&buffer);
+            changed = true;
+        }
+        if changed {
+            self.prune_unreferenced_blobs();
+            cx.notify();
+        }
+    }
+
+    /// Reject all unreviewed changes for a disk-tracked file directly on disk without opening a Buffer.
+    pub fn reject_file(&mut self, abs_path: &Path, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.review_preparing.remove(abs_path);
+        self.review_prepare_failed.remove(abs_path);
+        let Some(tracked) = self.tracked_files.remove(abs_path) else {
+            return Task::ready(Ok(()));
+        };
+        if let Some(buffer) = self.review_buffers.remove(abs_path) {
+            self.tracked_buffers.remove(&buffer);
+        }
+
+        let restore_content = match &tracked.status {
+            TrackedFileStatus::Modified { base }
+            | TrackedFileStatus::Created {
+                existing_base: Some(base),
+            }
+            | TrackedFileStatus::Deleted { base } => match self.snapshot_text(base) {
+                Some(text) => Some(text),
+                None => {
+                    self.tracked_files.insert(tracked.abs_path.clone(), tracked);
+                    return Task::ready(Err(anyhow::anyhow!(
+                        "无法还原 {}：变更前快照不可用（文件过大或非文本）",
+                        abs_path.display()
+                    )));
+                }
+            },
+            TrackedFileStatus::Created {
+                existing_base: None,
+            } => None,
+        };
+
+        let fs = self.project.read(cx).fs().clone();
+        let abs_path_owned = tracked.abs_path.clone();
+        let tracked_for_undo = tracked;
+        self.last_reject_undo = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let current_disk_text: Option<Arc<str>> = match fs.load(&abs_path_owned).await {
+                Ok(text) => Some(Arc::from(text)),
+                Err(_) => None,
+            };
+
+            match restore_content {
+                Some(original) => {
+                    if let Some(parent) = abs_path_owned.parent() {
+                        fs.create_dir(parent).await?;
+                    }
+                    fs.atomic_write(abs_path_owned.clone(), original.to_string())
+                        .await?;
+                }
+                None => {
+                    // Only delete newly created files if disk content still matches what agent wrote.
+                    let matches_agent_write = match (
+                        current_disk_text.as_deref(),
+                        tracked_for_undo.last_written_hash.as_deref(),
+                    ) {
+                        (Some(current), Some(expected_hash)) => {
+                            sha256_hex(current.as_bytes()) == expected_hash
+                        }
+                        _ => false,
+                    };
+                    if matches_agent_write {
+                        fs.remove_file(
+                            &abs_path_owned,
+                            RemoveOptions {
+                                recursive: false,
+                                ignore_if_not_exists: true,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+
+            this.update(cx, |this, cx| {
+                this.last_reject_undo = Some(LastRejectUndo {
+                    buffers: Vec::new(),
+                    files: vec![PerFileUndo {
+                        abs_path: tracked_for_undo.abs_path,
+                        project_path: tracked_for_undo.project_path,
+                        content_to_restore: current_disk_text,
+                        status: tracked_for_undo.status,
+                        diff_stats: tracked_for_undo.diff_stats,
+                        last_written_hash: tracked_for_undo.last_written_hash,
+                    }],
+                });
+                this.prune_unreferenced_blobs();
+                cx.notify();
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Acquires an on-demand review session guard. While at least one guard is alive,
+    /// `prepare_review_buffers` can materialize `Buffer` + `BufferDiff` pairs for `tracked_files`.
+    pub fn acquire_review_session(&mut self, cx: &mut Context<Self>) -> ReviewSessionGuard {
+        self.review_session_count = self.review_session_count.saturating_add(1);
+        ReviewSessionGuard {
+            action_log: cx.weak_entity(),
+            async_app: cx.to_async(),
+        }
+    }
+
+    fn release_review_session(&mut self, cx: &mut Context<Self>) {
+        self.review_session_count = self.review_session_count.saturating_sub(1);
+        if self.review_session_count == 0 {
+            self.release_review_buffers(cx);
+        }
+    }
+
+    /// Releases all on-demand review buffers while keeping disk-tracked metadata intact.
+    pub fn release_review_buffers(&mut self, cx: &mut Context<Self>) {
+        self.review_preparing.clear();
+        self.review_prepare_failed.clear();
+        if self.review_buffers.is_empty() {
+            return;
+        }
+        for (_, buffer) in self.review_buffers.drain() {
+            self.tracked_buffers.remove(&buffer);
+        }
+        cx.notify();
+    }
+
+    pub fn review_buffer_count(&self) -> usize {
+        self.review_buffers.len()
+    }
+
+    /// Returns whether there are `tracked_files` that have not yet been materialized into
+    /// on-demand review buffers (and are not already preparing or failed).
+    pub fn has_unprepared_review_buffers(&self) -> bool {
+        self.tracked_files.keys().any(|path| {
+            !self.review_buffers.contains_key(path)
+                && !self.review_preparing.contains(path)
+                && !self.review_prepare_failed.contains(path)
+        })
+    }
+
+    async fn build_review_diff_for_buffer(
+        buffer: &Entity<Buffer>,
+        base_text: Option<Arc<str>>,
+        cx: &mut AsyncApp,
+    ) -> Result<(
+        Rope,
+        text::BufferSnapshot,
+        Entity<BufferDiff>,
+        Patch<u32>,
+    )> {
+        let normalized_base = base_text
+            .as_deref()
+            .map(normalize_for_buffer_diff)
+            .unwrap_or_default();
+        let diff_base = Rope::from(normalized_base.as_str());
+        let diff_base_str: Arc<str> = Arc::from(normalized_base);
+
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        let (language, language_registry) = buffer.read_with(cx, |buffer, _| {
+            (buffer.language().cloned(), buffer.language_registry())
+        });
+        let diff = cx.new(|cx| {
+            let mut diff = BufferDiff::new(&buffer_snapshot, language, language_registry, cx);
+            diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
+            diff
+        });
+        diff.update(cx, |diff, cx| {
+            diff.set_base_text(Some(diff_base_str), buffer_snapshot.clone(), cx)
+        })
+        .await;
+        let diff_snapshot = diff.update(cx, |diff, cx| diff.snapshot(cx));
+        let unreviewed_edits = cx
+            .background_spawn({
+                let buffer_snapshot = buffer_snapshot.clone();
+                let diff_base = diff_base.clone();
+                async move {
+                    let mut unreviewed_edits = Patch::default();
+                    for hunk in diff_snapshot.hunks_intersecting_range(
+                        Anchor::min_for_buffer(buffer_snapshot.remote_id())
+                            ..Anchor::max_for_buffer(buffer_snapshot.remote_id()),
+                        &buffer_snapshot,
+                    ) {
+                        let old_range = diff_base
+                            .offset_to_point(hunk.diff_base_byte_range.start)
+                            ..diff_base.offset_to_point(hunk.diff_base_byte_range.end);
+                        let new_range = hunk.range.start..hunk.range.end;
+                        unreviewed_edits.push(point_to_row_edit(
+                            Edit {
+                                old: old_range,
+                                new: new_range,
+                            },
+                            &diff_base,
+                            buffer_snapshot.as_rope(),
+                        ));
+                    }
+                    unreviewed_edits
+                }
+            })
+            .await;
+
+        Ok((diff_base, buffer_snapshot, diff, unreviewed_edits))
+    }
+
+    fn insert_review_buffer(
+        &mut self,
+        abs_path: PathBuf,
+        buffer: Entity<Buffer>,
+        status: TrackedFileStatus,
+        diff_base: Rope,
+        buffer_snapshot: text::BufferSnapshot,
+        diff: Entity<BufferDiff>,
+        unreviewed_edits: Patch<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let buffer_status = match status {
+            TrackedFileStatus::Modified { .. } => TrackedBufferStatus::Modified,
+            TrackedFileStatus::Created { existing_base } => TrackedBufferStatus::Created {
+                existing_file_content: existing_base
+                    .as_ref()
+                    .and_then(|s| self.snapshot_text(s))
+                    .map(|text| Rope::from(normalize_for_buffer_diff(&text).as_str())),
+            },
+            TrackedFileStatus::Deleted { .. } => TrackedBufferStatus::Deleted,
+        };
+        let (diff_update_tx, diff_update_rx) = mpsc::unbounded();
+        let tracked_buffer = TrackedBuffer {
+            buffer: buffer.clone(),
+            diff_base,
+            unreviewed_edits,
+            snapshot: buffer_snapshot,
+            status: buffer_status,
+            version: buffer.read(cx).version(),
+            diff,
+            diff_update: diff_update_tx,
+            _open_lsp_handle: None,
+            _maintain_diff: cx.spawn({
+                let buffer = buffer.clone();
+                async move |this, cx| {
+                    Self::maintain_diff(this, buffer, diff_update_rx, cx)
+                        .await
+                        .ok();
+                }
+            }),
+            _subscription: cx.subscribe(&buffer, Self::handle_buffer_event),
+            disk_tracked_path: Some(abs_path.clone()),
+        };
+        self.review_buffers.insert(abs_path, buffer.clone());
+        self.tracked_buffers.insert(buffer, tracked_buffer);
+        cx.notify();
+    }
+
+    /// Reloads a clean open buffer from disk if its `saved_mtime` lags behind disk mtime.
+    async fn ensure_buffer_synced_with_disk(
+        buffer: &Entity<Buffer>,
+        fs: &Arc<dyn fs::Fs>,
+        abs_path: &Path,
+        cx: &mut AsyncApp,
+    ) {
+        let (is_dirty, saved_mtime) = buffer.read_with(cx, |buffer, _| {
+            (buffer.is_dirty(), buffer.saved_mtime())
+        });
+        if is_dirty {
+            return;
+        }
+        let disk_mtime = fs
+            .metadata(abs_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|meta| meta.mtime);
+        if disk_mtime.is_some() && disk_mtime != saved_mtime {
+            let rx = buffer.update(cx, |buffer, cx| buffer.reload(cx));
+            rx.await.ok();
+        }
+    }
+
+    /// Materializes on-demand `Buffer` + `BufferDiff` entries for all currently `tracked_files`
+    /// so `AgentDiffPane` can render interactive hunk-level review.
+    pub fn prepare_review_buffers(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let pending: Vec<(PathBuf, Option<ProjectPath>, TrackedFileStatus, Option<Arc<str>>)> = self
+            .tracked_files
+            .values()
+            .filter(|tracked| {
+                !self.review_buffers.contains_key(&tracked.abs_path)
+                    && !self.review_preparing.contains(&tracked.abs_path)
+                    && !self.review_prepare_failed.contains(&tracked.abs_path)
+            })
+            .map(|tracked| {
+                let base_text = match &tracked.status {
+                    TrackedFileStatus::Modified { base }
+                    | TrackedFileStatus::Created {
+                        existing_base: Some(base),
+                    }
+                    | TrackedFileStatus::Deleted { base } => self.snapshot_text(base),
+                    TrackedFileStatus::Created {
+                        existing_base: None,
+                    } => None,
+                };
+                (
+                    tracked.abs_path.clone(),
+                    tracked.project_path.clone(),
+                    tracked.status.clone(),
+                    base_text,
+                )
+            })
+            .collect();
+
+        if pending.is_empty() {
+            return Task::ready(Ok(()));
+        }
+
+        for (abs_path, _, _, _) in &pending {
+            self.review_preparing.insert(abs_path.clone());
+        }
+
+        let project = self.project.clone();
+        let fs = project.read(cx).fs().clone();
+        cx.spawn(async move |this, cx| {
+            for (abs_path, project_path, status, base_text) in pending {
+                let is_still_active = this
+                    .read_with(cx, |this, _| {
+                        this.review_session_count > 0
+                            && this.tracked_files.contains_key(&abs_path)
+                            && !this.review_buffers.contains_key(&abs_path)
+                    })
+                    .unwrap_or(false);
+                if !is_still_active {
+                    this.update(cx, |this, _| {
+                        this.review_preparing.remove(&abs_path);
+                    })
+                    .ok();
+                    continue;
+                }
+
+                let open_task = project.update(cx, |project, cx| {
+                    if let Some(project_path) = project_path.clone() {
+                        project.open_buffer(project_path, cx)
+                    } else {
+                        project.open_local_buffer(&abs_path, cx)
+                    }
+                });
+                let Ok(buffer) = open_task.await else {
+                    this.update(cx, |this, _| {
+                        this.review_preparing.remove(&abs_path);
+                        this.review_prepare_failed.insert(abs_path);
+                    })
+                    .ok();
+                    continue;
+                };
+
+                Self::ensure_buffer_synced_with_disk(&buffer, &fs, &abs_path, cx).await;
+
+                let (diff_base, buffer_snapshot, diff, unreviewed_edits) =
+                    Self::build_review_diff_for_buffer(&buffer, base_text, cx).await?;
+
+                this.update(cx, |this, cx| {
+                    this.review_preparing.remove(&abs_path);
+                    if this.review_session_count == 0
+                        || !this.tracked_files.contains_key(&abs_path)
+                        || this.review_buffers.contains_key(&abs_path)
+                    {
+                        return;
+                    }
+                    this.insert_review_buffer(
+                        abs_path,
+                        buffer,
+                        status,
+                        diff_base,
+                        buffer_snapshot,
+                        diff,
+                        unreviewed_edits,
+                        cx,
+                    );
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Ensures an already-open singleton `Buffer` has an on-demand `BufferDiff` attached if its
+    /// file is in `tracked_files` (used by single-file inline review). Never opens new files.
+    pub fn ensure_review_buffer_for_open_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Entity<BufferDiff>>>> {
+        if let Some(tracked) = self.tracked_buffers.get(&buffer) {
+            return Some(Task::ready(Ok(tracked.diff.clone())));
+        }
+        let abs_path = buffer
+            .read(cx)
+            .file()
+            .and_then(|file| file.as_local())
+            .map(|local| local.abs_path(cx))?;
+        if self.review_preparing.contains(&abs_path) {
+            return None;
+        }
+        let tracked_file = self.tracked_files.get(&abs_path)?.clone();
+        let base_text = match &tracked_file.status {
+            TrackedFileStatus::Modified { base }
+            | TrackedFileStatus::Created {
+                existing_base: Some(base),
+            }
+            | TrackedFileStatus::Deleted { base } => self.snapshot_text(base),
+            TrackedFileStatus::Created {
+                existing_base: None,
+            } => None,
+        };
+        let status = tracked_file.status;
+        self.review_preparing.insert(abs_path.clone());
+        let fs = self.project.read(cx).fs().clone();
+
+        Some(cx.spawn(async move |this, cx| {
+            Self::ensure_buffer_synced_with_disk(&buffer, &fs, &abs_path, cx).await;
+
+            let (diff_base, buffer_snapshot, diff, unreviewed_edits) =
+                Self::build_review_diff_for_buffer(&buffer, base_text, cx).await?;
+
+            let result_diff = diff.clone();
+            this.update(cx, |this, cx| {
+                this.review_preparing.remove(&abs_path);
+                if !this.tracked_files.contains_key(&abs_path)
+                    || this.tracked_buffers.contains_key(&buffer)
+                {
+                    return;
+                }
+                this.insert_review_buffer(
+                    abs_path,
+                    buffer,
+                    status,
+                    diff_base,
+                    buffer_snapshot,
+                    diff,
+                    unreviewed_edits,
+                    cx,
+                );
+            })?;
+            Ok(result_diff)
+        }))
+    }
+
+    /// Detaches an on-demand review buffer when its single-file editor closes and no pane session is open.
+    pub fn release_review_buffer_for_path(&mut self, abs_path: &Path, cx: &mut Context<Self>) {
+        if self.review_session_count > 0 {
+            return;
+        }
+        self.review_preparing.remove(abs_path);
+        if let Some(buffer) = self.review_buffers.remove(abs_path) {
+            self.tracked_buffers.remove(&buffer);
+            cx.notify();
+        }
+    }
+
+    /// Returns lightweight summaries of all unreviewed changed files (combining disk-tracked files
+    /// and any live-tracked buffers without opening new Buffers).
+    pub fn changed_files(&self, cx: &App) -> Vec<ChangedFileSummary> {
+        let mut results = Vec::new();
+        let mut covered_paths = HashSet::default();
+
+        for tracked in self.tracked_files.values() {
+            covered_paths.insert(tracked.abs_path.clone());
+            let rel_path = tracked
+                .project_path
+                .as_ref()
+                .map(|project_path| project_path.path.clone());
+            results.push(ChangedFileSummary {
+                source: ChangedFileSource::Disk {
+                    abs_path: tracked.abs_path.clone(),
+                    project_path: tracked.project_path.clone(),
+                },
+                abs_path: Some(tracked.abs_path.clone()),
+                project_path: tracked.project_path.clone(),
+                rel_path,
+                diff_stats: tracked.diff_stats,
+                is_deleted: matches!(tracked.status, TrackedFileStatus::Deleted { .. }),
+            });
+        }
+
+        for (buffer, tracked) in &self.tracked_buffers {
+            if let Some(disk_path) = &tracked.disk_tracked_path
+                && covered_paths.contains(disk_path)
+            {
+                continue;
+            }
+            if !tracked.has_edits(cx) {
+                continue;
+            }
+            let buf_ref = buffer.read(cx);
+            let abs_path = buf_ref
+                .file()
+                .and_then(|file| file.as_local())
+                .map(|local| local.abs_path(cx));
+            if let Some(abs_path) = &abs_path
+                && covered_paths.contains(abs_path)
+            {
+                continue;
+            }
+            let project_path = buf_ref.project_path(cx);
+            let rel_path = buf_ref.file().map(|file| file.path().clone());
+            let diff_stats = DiffStats::single_file(tracked.diff.read(cx));
+            results.push(ChangedFileSummary {
+                source: ChangedFileSource::Buffer {
+                    buffer: buffer.clone(),
+                },
+                abs_path,
+                project_path,
+                rel_path,
+                diff_stats,
+                is_deleted: matches!(tracked.status, TrackedBufferStatus::Deleted),
+            });
+        }
+
+        results
+    }
+
+    pub fn has_changed_files(&self, cx: &App) -> bool {
+        !self.tracked_files.is_empty()
+            || self.tracked_buffers.values().any(|tracked| {
+                tracked.disk_tracked_path.is_none() && tracked.has_edits(cx)
+            })
+    }
+
+    pub fn changed_files_diff_stats(&self, cx: &App) -> DiffStats {
+        let mut total = DiffStats::default();
+        for summary in self.changed_files(cx) {
+            total.lines_added += summary.diff_stats.lines_added;
+            total.lines_removed += summary.diff_stats.lines_removed;
+        }
+        total
+    }
+
+    fn checkpoint_path(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<PathBuf> {
+        let project_path = buffer.read(cx).project_path(cx)?;
+        self.project.read(cx).absolute_path(&project_path, cx)
+    }
+
+    /// Remembers a buffer's content before the agent changes it, so the first
+    /// change in this turn can commit it to the current checkpoint.
+    fn record_checkpoint_candidate(&mut self, buffer: &Entity<Buffer>, cx: &App) {
+        let Some(checkpoint) = self.checkpoints.last() else {
+            return;
+        };
+        let Some(path) = self.checkpoint_path(buffer, cx) else {
+            return;
+        };
+        if self.checkpoint_candidates.contains_key(&path)
+            || checkpoint
+                .files
+                .iter()
+                .any(|(existing, _)| existing == &path)
+        {
+            return;
+        }
+        let buffer = buffer.read(cx);
+        let content = buffer
+            .file()
+            .is_some_and(|file| file.disk_state().exists())
+            .then(|| buffer.as_rope().clone());
+        self.checkpoint_candidates.insert(path, content);
+    }
+
+    fn commit_checkpoint_candidate(&mut self, buffer: &Entity<Buffer>, cx: &App) {
+        let Some(path) = self.checkpoint_path(buffer, cx) else {
+            return;
+        };
+        let Some(content) = self.checkpoint_candidates.remove(&path) else {
+            return;
+        };
+        let hash = match content {
+            Some(content) => {
+                let content = content.to_string();
+                match self.store_snapshot_content(&content) {
+                    SnapshotContent::Recorded(hash) => Some(hash),
+                    SnapshotContent::Unrecorded => return,
+                }
+            }
+            None => None,
+        };
+        if let Some(checkpoint) = self.checkpoints.last_mut() {
+            Arc::make_mut(checkpoint).files.push((path, hash));
+        }
+    }
+
+    pub fn project(&self) -> &Entity<Project> {
+        &self.project
+    }
+
+    pub fn file_read_time(&self, path: &Path) -> Option<MTime> {
+        self.file_read_times.get(path).copied()
+    }
+
+    fn update_file_read_time(&mut self, buffer: &Entity<Buffer>, cx: &App) {
+        let buffer = buffer.read(cx);
+        if let Some(file) = buffer.file() {
+            if let Some(local_file) = file.as_local() {
+                if let Some(mtime) = file.disk_state().mtime() {
+                    let abs_path = local_file.abs_path(cx);
+                    self.file_read_times.insert(abs_path, mtime);
+                }
+            }
+        }
+    }
+
+    fn remove_file_read_time(&mut self, buffer: &Entity<Buffer>, cx: &App) {
+        let buffer = buffer.read(cx);
+        if let Some(file) = buffer.file() {
+            if let Some(local_file) = file.as_local() {
+                let abs_path = local_file.abs_path(cx);
+                self.file_read_times.remove(&abs_path);
+            }
+        }
+    }
+
+    fn track_buffer_internal(
+        &mut self,
+        buffer: Entity<Buffer>,
+        is_created: bool,
+        cx: &mut Context<Self>,
+    ) -> &mut TrackedBuffer {
+        let status = if is_created {
+            if let Some(tracked) = self.tracked_buffers.remove(&buffer) {
+                match tracked.status {
+                    TrackedBufferStatus::Created {
+                        existing_file_content,
+                    } => TrackedBufferStatus::Created {
+                        existing_file_content,
+                    },
+                    TrackedBufferStatus::Modified | TrackedBufferStatus::Deleted => {
+                        TrackedBufferStatus::Created {
+                            existing_file_content: Some(tracked.diff_base),
+                        }
+                    }
+                }
+            } else if buffer
+                .read(cx)
+                .file()
+                .is_some_and(|file| file.disk_state().exists())
+            {
+                TrackedBufferStatus::Created {
+                    existing_file_content: Some(buffer.read(cx).as_rope().clone()),
+                }
+            } else {
+                TrackedBufferStatus::Created {
+                    existing_file_content: None,
+                }
+            }
+        } else {
+            TrackedBufferStatus::Modified
+        };
+
+        let tracked_buffer = self
+            .tracked_buffers
+            .entry(buffer.clone())
+            .or_insert_with(|| {
+                let open_lsp_handle = self.project.update(cx, |project, cx| {
+                    project.register_buffer_with_language_servers(&buffer, cx)
+                });
+
+                let text_snapshot = buffer.read(cx).text_snapshot();
+                let language = buffer.read(cx).language().cloned();
+                let language_registry = buffer.read(cx).language_registry();
+                let diff = cx.new(|cx| {
+                    let mut diff = BufferDiff::new(&text_snapshot, language, language_registry, cx);
+                    diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
+                    diff
+                });
+                let (diff_update_tx, diff_update_rx) = mpsc::unbounded();
+                let diff_base;
+                let unreviewed_edits;
+                if is_created {
+                    if let TrackedBufferStatus::Created {
+                        existing_file_content: Some(existing_content),
+                    } = &status
+                    {
+                        diff_base = existing_content.clone();
+                        unreviewed_edits = Patch::new(vec![Edit {
+                            old: 0..existing_content.max_point().row + 1,
+                            new: 0..text_snapshot.max_point().row + 1,
+                        }]);
+                    } else {
+                        diff_base = Rope::default();
+                        unreviewed_edits = Patch::new(vec![Edit {
+                            old: 0..1,
+                            new: 0..text_snapshot.max_point().row + 1,
+                        }]);
+                    }
+                } else {
+                    diff_base = buffer.read(cx).as_rope().clone();
+                    unreviewed_edits = Patch::default();
+                }
+                TrackedBuffer {
+                    buffer: buffer.clone(),
+                    diff_base,
+                    unreviewed_edits,
+                    snapshot: text_snapshot,
+                    status,
+                    version: buffer.read(cx).version(),
+                    diff,
+                    diff_update: diff_update_tx,
+                    _open_lsp_handle: Some(open_lsp_handle),
+                    _maintain_diff: cx.spawn({
+                        let buffer = buffer.clone();
+                        async move |this, cx| {
+                            Self::maintain_diff(this, buffer, diff_update_rx, cx)
+                                .await
+                                .ok();
+                        }
+                    }),
+                    _subscription: cx.subscribe(&buffer, Self::handle_buffer_event),
+                    disk_tracked_path: None,
+                }
+            });
+        tracked_buffer.version = buffer.read(cx).version();
+        tracked_buffer
+    }
+
+    fn handle_buffer_event(
+        &mut self,
+        buffer: Entity<Buffer>,
+        event: &BufferEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            BufferEvent::Edited { .. } => {
+                let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+                    return;
+                };
+                let buffer_version = buffer.read(cx).version();
+                if !buffer_version.changed_since(&tracked_buffer.version) {
+                    return;
+                }
+                self.handle_buffer_edited(buffer, cx);
+            }
+            BufferEvent::FileHandleChanged => {
+                self.handle_buffer_file_changed(buffer, cx);
+            }
+            _ => {}
+        };
+    }
+
+    fn handle_buffer_edited(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+            return;
+        };
+        tracked_buffer.schedule_diff_update(ChangeAuthor::User, cx);
+    }
+
+    fn handle_buffer_file_changed(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+            return;
+        };
+
+        match tracked_buffer.status {
+            TrackedBufferStatus::Created { .. } | TrackedBufferStatus::Modified => {
+                if buffer
+                    .read(cx)
+                    .file()
+                    .is_some_and(|file| file.disk_state().is_deleted())
+                {
+                    // If the buffer had been edited by a tool, but it got
+                    // deleted externally, we want to stop tracking it.
+                    self.tracked_buffers.remove(&buffer);
+                }
+                cx.notify();
+            }
+            TrackedBufferStatus::Deleted => {
+                if buffer
+                    .read(cx)
+                    .file()
+                    .is_some_and(|file| !file.disk_state().is_deleted())
+                {
+                    // If the buffer had been deleted by a tool, but it got
+                    // resurrected externally, we want to clear the edits we
+                    // were tracking and reset the buffer's state.
+                    self.tracked_buffers.remove(&buffer);
+                    self.track_buffer_internal(buffer, false, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    async fn maintain_diff(
+        this: WeakEntity<Self>,
+        buffer: Entity<Buffer>,
+        mut buffer_updates: mpsc::UnboundedReceiver<(ChangeAuthor, text::BufferSnapshot)>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let git_diff = this
+            .update(cx, |this, cx| {
+                this.project.update(cx, |project, cx| {
+                    project.open_uncommitted_diff(buffer.clone(), cx)
+                })
+            })?
+            .await
+            .ok();
+        let (mut git_diff_updates_tx, mut git_diff_updates_rx) = watch::channel(());
+        let _diff_subscription = if let Some(git_diff) = git_diff.as_ref() {
+            cx.update(|cx| {
+                Some(cx.subscribe(git_diff, move |_, event, _cx| {
+                    if matches!(event, buffer_diff::BufferDiffEvent::BaseTextChanged) {
+                        git_diff_updates_tx.send(()).ok();
+                    }
+                }))
+            })
+        } else {
+            None
+        };
+
+        loop {
+            futures::select_biased! {
+                buffer_update = buffer_updates.next() => {
+                    let Some(buffer_update) = buffer_update else {
+                        break;
+                    };
+                    // A streamed agent edit queues an update per chunk faster than each diff
+                    // completes. Agent edits leave the diff base unchanged, so a run of them
+                    // only needs the diff of its latest snapshot.
+                    let mut updates = vec![buffer_update];
+                    while let Some(Some(update)) = buffer_updates.next().now_or_never() {
+                        if matches!(update.0, ChangeAuthor::Agent)
+                            && let Some(last) = updates.last_mut()
+                            && matches!(last.0, ChangeAuthor::Agent)
+                        {
+                            *last = update;
+                        } else {
+                            updates.push(update);
+                        }
+                    }
+                    for (author, buffer_snapshot) in updates {
+                        Self::track_edits(&this, &buffer, author, buffer_snapshot, cx).await?;
+                    }
+                }
+                _ = git_diff_updates_rx.changed().fuse() => {
+                    if let Some(git_diff) = git_diff.as_ref() {
+                        Self::keep_committed_edits(&this, &buffer, git_diff, cx).await?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn track_edits(
+        this: &WeakEntity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        author: ChangeAuthor,
+        buffer_snapshot: text::BufferSnapshot,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let rebase = this.update(cx, |this, cx| {
+            let tracked_buffer = this
+                .tracked_buffers
+                .get_mut(buffer)
+                .context("buffer not tracked")?;
+
+            let rebase = cx.background_spawn({
+                let mut base_text = tracked_buffer.diff_base.clone();
+                let old_snapshot = tracked_buffer.snapshot.clone();
+                let new_snapshot = buffer_snapshot.clone();
+                let unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
+                let edits = diff_snapshots(&old_snapshot, &new_snapshot);
+                async move {
+                    if let ChangeAuthor::User = author {
+                        apply_non_conflicting_edits(
+                            &unreviewed_edits,
+                            edits,
+                            &mut base_text,
+                            new_snapshot.as_rope(),
+                        );
+                    }
+
+                    (Arc::from(base_text.to_string().as_str()), base_text)
+                }
+            });
+
+            anyhow::Ok(rebase)
+        })??;
+        let (new_base_text, new_diff_base) = rebase.await;
+
+        Self::update_diff(
+            this,
+            buffer,
+            buffer_snapshot,
+            new_base_text,
+            new_diff_base,
+            cx,
+        )
+        .await
+    }
+
+    async fn keep_committed_edits(
+        this: &WeakEntity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        git_diff: &Entity<BufferDiff>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let buffer_snapshot = this.read_with(cx, |this, _cx| {
+            let tracked_buffer = this
+                .tracked_buffers
+                .get(buffer)
+                .context("buffer not tracked")?;
+            anyhow::Ok(tracked_buffer.snapshot.clone())
+        })??;
+        let (new_base_text, new_diff_base) = this
+            .read_with(cx, |this, cx| {
+                let tracked_buffer = this
+                    .tracked_buffers
+                    .get(buffer)
+                    .context("buffer not tracked")?;
+                let old_unreviewed_edits = tracked_buffer.unreviewed_edits.clone();
+                let agent_diff_base = tracked_buffer.diff_base.clone();
+                let git_diff_base = git_diff.read(cx).base_text(cx).as_rope().clone();
+                let buffer_text = tracked_buffer.snapshot.as_rope().clone();
+                anyhow::Ok(cx.background_spawn(async move {
+                    if buffer_text.len() == git_diff_base.len()
+                        && buffer_text.chars_at(0).eq(git_diff_base.chars_at(0))
+                    {
+                        return (Arc::<str>::from(git_diff_base.to_string()), git_diff_base);
+                    }
+                    let mut old_unreviewed_edits = old_unreviewed_edits.into_iter().peekable();
+                    let committed_edits = language::line_diff(
+                        &agent_diff_base.to_string(),
+                        &git_diff_base.to_string(),
+                    )
+                    .into_iter()
+                    .map(|(old, new)| Edit { old, new });
+
+                    let mut new_agent_diff_base = agent_diff_base.clone();
+                    let mut row_delta = 0i32;
+                    for committed in committed_edits {
+                        while let Some(unreviewed) = old_unreviewed_edits.peek() {
+                            // If the committed edit matches the unreviewed
+                            // edit, assume the user wants to keep it.
+                            if committed.old == unreviewed.old {
+                                let unreviewed_new =
+                                    buffer_text.slice_rows(unreviewed.new.clone()).to_string();
+                                let committed_new =
+                                    git_diff_base.slice_rows(committed.new.clone()).to_string();
+                                if unreviewed_new == committed_new {
+                                    let old_byte_start =
+                                        new_agent_diff_base.point_to_offset(Point::new(
+                                            (unreviewed.old.start as i32 + row_delta) as u32,
+                                            0,
+                                        ));
+                                    let old_byte_end =
+                                        new_agent_diff_base.point_to_offset(cmp::min(
+                                            Point::new(
+                                                (unreviewed.old.end as i32 + row_delta) as u32,
+                                                0,
+                                            ),
+                                            new_agent_diff_base.max_point(),
+                                        ));
+                                    new_agent_diff_base
+                                        .replace(old_byte_start..old_byte_end, &unreviewed_new);
+                                    row_delta +=
+                                        unreviewed.new_len() as i32 - unreviewed.old_len() as i32;
+                                }
+                            } else if unreviewed.old.start >= committed.old.end {
+                                break;
+                            }
+
+                            old_unreviewed_edits.next().unwrap();
+                        }
+                    }
+
+                    (
+                        Arc::from(new_agent_diff_base.to_string().as_str()),
+                        new_agent_diff_base,
+                    )
+                }))
+            })??
+            .await;
+
+        Self::update_diff(
+            this,
+            buffer,
+            buffer_snapshot,
+            new_base_text,
+            new_diff_base,
+            cx,
+        )
+        .await
+    }
+
+    async fn update_diff(
+        this: &WeakEntity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        buffer_snapshot: text::BufferSnapshot,
+        new_base_text: Arc<str>,
+        new_diff_base: Rope,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let diff = this.read_with(cx, |this, _cx| {
+            let tracked_buffer = this
+                .tracked_buffers
+                .get(buffer)
+                .context("buffer not tracked")?;
+            anyhow::Ok(tracked_buffer.diff.clone())
+        })??;
+        diff.update(cx, |diff, cx| {
+            diff.set_base_text(Some(new_base_text), buffer_snapshot.clone(), cx)
+        })
+        .await;
+        let diff_snapshot = diff.update(cx, |diff, cx| diff.snapshot(cx));
+
+        let unreviewed_edits = cx
+            .background_spawn({
+                let buffer_snapshot = buffer_snapshot.clone();
+                let new_diff_base = new_diff_base.clone();
+                async move {
+                    let mut unreviewed_edits = Patch::default();
+                    for hunk in diff_snapshot.hunks_intersecting_range(
+                        Anchor::min_for_buffer(buffer_snapshot.remote_id())
+                            ..Anchor::max_for_buffer(buffer_snapshot.remote_id()),
+                        &buffer_snapshot,
+                    ) {
+                        let old_range = new_diff_base
+                            .offset_to_point(hunk.diff_base_byte_range.start)
+                            ..new_diff_base.offset_to_point(hunk.diff_base_byte_range.end);
+                        let new_range = hunk.range.start..hunk.range.end;
+                        unreviewed_edits.push(point_to_row_edit(
+                            Edit {
+                                old: old_range,
+                                new: new_range,
+                            },
+                            &new_diff_base,
+                            buffer_snapshot.as_rope(),
+                        ));
+                    }
+                    unreviewed_edits
+                }
+            })
+            .await;
+        this.update(cx, |this, cx| {
+            let (disk_path, has_unreviewed, new_base_string, new_stats) = {
+                let tracked_buffer = this
+                    .tracked_buffers
+                    .get_mut(buffer)
+                    .context("buffer not tracked")?;
+                tracked_buffer.diff_base = new_diff_base;
+                tracked_buffer.snapshot = buffer_snapshot;
+                tracked_buffer.unreviewed_edits = unreviewed_edits;
+                let disk_path = tracked_buffer.disk_tracked_path.clone();
+                let has_unreviewed = tracked_buffer.has_edits(cx);
+                let new_base_string = disk_path.as_ref().map(|_| {
+                    let buf_ref = buffer.read(cx);
+                    restore_disk_format_for_buffer(
+                        &tracked_buffer.diff_base.to_string(),
+                        buf_ref.has_bom(),
+                        buf_ref.line_ending(),
+                    )
+                });
+                let new_stats = DiffStats::single_file(tracked_buffer.diff.read(cx));
+                (disk_path, has_unreviewed, new_base_string, new_stats)
+            };
+
+            if let Some(disk_path) = disk_path {
+                if !has_unreviewed {
+                    this.tracked_files.remove(&disk_path);
+                    this.prune_unreferenced_blobs();
+                } else if let Some(new_base_string) = new_base_string {
+                    let base_snapshot = this.store_snapshot_content(&new_base_string);
+                    if let Some(tracked_file) = this.tracked_files.get_mut(&disk_path) {
+                        match &mut tracked_file.status {
+                            TrackedFileStatus::Modified { base } => *base = base_snapshot,
+                            TrackedFileStatus::Created { existing_base } => {
+                                *existing_base = Some(base_snapshot);
+                            }
+                            TrackedFileStatus::Deleted { base } => *base = base_snapshot,
+                        }
+                        tracked_file.diff_stats = new_stats;
+                    }
+                }
+            }
+
+            cx.notify();
+            anyhow::Ok(())
+        })?
+    }
+
+    /// Track a buffer as read by agent, so we can notify the model about user edits.
+    pub fn buffer_read(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        self.buffer_read_impl(buffer, true, cx);
+    }
+
+    fn buffer_read_impl(
+        &mut self,
+        buffer: Entity<Buffer>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            // We don't want to share read times since the other agent hasn't read it necessarily
+            linked_action_log.update(cx, |log, cx| {
+                log.buffer_read_impl(buffer.clone(), false, cx);
+            });
+        }
+        if record_file_read_time {
+            self.update_file_read_time(&buffer, cx);
+        }
+        self.record_checkpoint_candidate(&buffer, cx);
+        self.track_buffer_internal(buffer, false, cx);
+    }
+
+    /// Mark a buffer as created by agent, so we can refresh it in the context
+    pub fn buffer_created(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        self.buffer_created_impl(buffer, true, cx);
+    }
+
+    fn buffer_created_impl(
+        &mut self,
+        buffer: Entity<Buffer>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            // We don't want to share read times since the other agent hasn't read it necessarily
+            linked_action_log.update(cx, |log, cx| {
+                log.buffer_created_impl(buffer.clone(), false, cx);
+            });
+        }
+        if record_file_read_time {
+            self.update_file_read_time(&buffer, cx);
+        }
+        // Called before the agent writes the file, so the current content is the original.
+        self.record_checkpoint_candidate(&buffer, cx);
+        self.commit_checkpoint_candidate(&buffer, cx);
+        self.track_buffer_internal(buffer, true, cx);
+    }
+
+    /// Mark a buffer as edited by agent, so we can refresh it in the context
+    pub fn buffer_edited(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        self.buffer_edited_impl(buffer, true, cx);
+    }
+
+    fn buffer_edited_impl(
+        &mut self,
+        buffer: Entity<Buffer>,
+        record_file_read_time: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(linked_action_log) = &self.linked_action_log {
+            // We don't want to share read times since the other agent hasn't read it necessarily
+            linked_action_log.update(cx, |log, cx| {
+                log.buffer_edited_impl(buffer.clone(), false, cx);
+            });
+        }
+        if record_file_read_time {
+            self.update_file_read_time(&buffer, cx);
+        }
+        // Edit callers read the buffer before editing, which recorded the original.
+        self.commit_checkpoint_candidate(&buffer, cx);
+        let new_version = buffer.read(cx).version();
+        let tracked_buffer = self.track_buffer_internal(buffer, false, cx);
+        if let TrackedBufferStatus::Deleted = tracked_buffer.status {
+            tracked_buffer.status = TrackedBufferStatus::Modified;
+        }
+
+        tracked_buffer.version = new_version;
+        tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+    }
+
+    pub fn will_delete_buffer(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        self.record_checkpoint_candidate(&buffer, cx);
+        self.commit_checkpoint_candidate(&buffer, cx);
+        // Ok to propagate file read time removal to linked action log
+        self.remove_file_read_time(&buffer, cx);
+        let has_linked_action_log = self.linked_action_log.is_some();
+        let tracked_buffer = self.track_buffer_internal(buffer.clone(), false, cx);
+        match tracked_buffer.status {
+            TrackedBufferStatus::Created { .. } => {
+                self.tracked_buffers.remove(&buffer);
+                cx.notify();
+            }
+            TrackedBufferStatus::Modified => {
+                tracked_buffer.status = TrackedBufferStatus::Deleted;
+                if !has_linked_action_log {
+                    buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+                    tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+                }
+            }
+
+            TrackedBufferStatus::Deleted => {}
+        }
+
+        if let Some(linked_action_log) = &mut self.linked_action_log {
+            linked_action_log.update(cx, |log, cx| log.will_delete_buffer(buffer.clone(), cx));
+        }
+
+        if has_linked_action_log && let Some(tracked_buffer) = self.tracked_buffers.get(&buffer) {
+            tracked_buffer.schedule_diff_update(ChangeAuthor::Agent, cx);
+        }
+
+        cx.notify();
+    }
+
+    pub fn keep_edits_in_range(
+        &mut self,
+        buffer: Entity<Buffer>,
+        buffer_range: Range<impl language::ToPoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+            return;
+        };
+
+        match tracked_buffer.status {
+            TrackedBufferStatus::Deleted => {
+                let disk_path = tracked_buffer.disk_tracked_path.clone();
+                self.tracked_buffers.remove(&buffer);
+                if let Some(disk_path) = disk_path {
+                    self.review_buffers.remove(&disk_path);
+                    self.tracked_files.remove(&disk_path);
+                    self.prune_unreferenced_blobs();
+                }
+                cx.notify();
+            }
+            _ => {
+                let buffer = buffer.read(cx);
+                let buffer_range =
+                    buffer_range.start.to_point(buffer)..buffer_range.end.to_point(buffer);
+                let mut delta = 0i32;
+                tracked_buffer.unreviewed_edits.retain_mut(|edit| {
+                    edit.old.start = (edit.old.start as i32 + delta) as u32;
+                    edit.old.end = (edit.old.end as i32 + delta) as u32;
+
+                    if buffer_range.end.row < edit.new.start
+                        || buffer_range.start.row > edit.new.end
+                    {
+                        true
+                    } else {
+                        let old_range = tracked_buffer
+                            .diff_base
+                            .point_to_offset(Point::new(edit.old.start, 0))
+                            ..tracked_buffer.diff_base.point_to_offset(cmp::min(
+                                Point::new(edit.old.end, 0),
+                                tracked_buffer.diff_base.max_point(),
+                            ));
+                        let new_range = tracked_buffer
+                            .snapshot
+                            .point_to_offset(Point::new(edit.new.start, 0))
+                            ..tracked_buffer.snapshot.point_to_offset(cmp::min(
+                                Point::new(edit.new.end, 0),
+                                tracked_buffer.snapshot.max_point(),
+                            ));
+                        tracked_buffer.diff_base.replace(
+                            old_range,
+                            &tracked_buffer
+                                .snapshot
+                                .text_for_range(new_range)
+                                .collect::<String>(),
+                        );
+                        delta += edit.new_len() as i32 - edit.old_len() as i32;
+                        false
+                    }
+                });
+                if tracked_buffer.unreviewed_edits.is_empty()
+                    && let TrackedBufferStatus::Created { .. } = &mut tracked_buffer.status
+                {
+                    tracked_buffer.status = TrackedBufferStatus::Modified;
+                }
+                tracked_buffer.schedule_diff_update(ChangeAuthor::User, cx);
+            }
+        }
+    }
+
+    pub fn reject_edits_in_ranges(
+        &mut self,
+        buffer: Entity<Buffer>,
+        buffer_ranges: Vec<Range<impl language::ToPoint>>,
+        cx: &mut Context<Self>,
+    ) -> (Task<Result<()>>, Option<PerBufferUndo>) {
+        let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
+            return (Task::ready(Ok(())), None);
+        };
+
+        let mut undo_info: Option<PerBufferUndo> = None;
+        let task = match &tracked_buffer.status {
+            TrackedBufferStatus::Created {
+                existing_file_content,
+            } => {
+                let task = if let Some(existing_file_content) = existing_file_content {
+                    // Capture the agent's content before restoring existing file content
+                    let agent_content = buffer.read(cx).text();
+                    let buffer_id = buffer.read(cx).remote_id();
+
+                    buffer.update(cx, |buffer, cx| {
+                        buffer.start_transaction();
+                        buffer.set_text("", cx);
+                        for chunk in existing_file_content.chunks() {
+                            buffer.append(chunk, cx);
+                        }
+                        buffer.end_transaction(cx);
+                    });
+
+                    undo_info = Some(PerBufferUndo {
+                        buffer: buffer.downgrade(),
+                        edits_to_restore: vec![(
+                            Anchor::min_for_buffer(buffer_id)..Anchor::max_for_buffer(buffer_id),
+                            agent_content,
+                        )],
+                        status: UndoBufferStatus::Created {
+                            had_existing_content: true,
+                        },
+                    });
+
+                    self.project
+                        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                } else {
+                    // For a file created by AI with no pre-existing content,
+                    // only delete the file if we're certain it contains only AI content
+                    // with no edits from the user.
+
+                    let initial_version = tracked_buffer.version.clone();
+                    let current_version = buffer.read(cx).version();
+
+                    let current_content = buffer.read(cx).text();
+                    let tracked_content = tracked_buffer.snapshot.text();
+
+                    let is_ai_only_content =
+                        initial_version == current_version && current_content == tracked_content;
+
+                    if is_ai_only_content {
+                        let task = buffer
+                            .read(cx)
+                            .entry_id(cx)
+                            .and_then(|entry_id| {
+                                self.project
+                                    .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+                            })
+                            .unwrap_or_else(|| Task::ready(Ok(())));
+
+                        cx.background_spawn(async move {
+                            task.await?;
+                            Ok(())
+                        })
+                    } else {
+                        // Not sure how to disentangle edits made by the user
+                        // from edits made by the AI at this point.
+                        // For now, preserve both to avoid data loss.
+                        //
+                        // TODO: Better solution (disable "拒绝" after user makes some
+                        // edit or find a way to differentiate between AI and user edits)
+                        Task::ready(Ok(()))
+                    }
+                };
+
+                let disk_path = tracked_buffer.disk_tracked_path.clone();
+                self.tracked_buffers.remove(&buffer);
+                if let Some(disk_path) = disk_path {
+                    self.review_buffers.remove(&disk_path);
+                    self.tracked_files.remove(&disk_path);
+                    self.prune_unreferenced_blobs();
+                }
+                cx.notify();
+                task
+            }
+            TrackedBufferStatus::Deleted => {
+                let disk_path = tracked_buffer.disk_tracked_path.clone();
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_text(tracked_buffer.diff_base.to_string(), cx)
+                });
+                let save = self
+                    .project
+                    .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+
+                // Clear all tracked edits for this buffer and start over as if we just read it.
+                self.tracked_buffers.remove(&buffer);
+                if let Some(disk_path) = disk_path {
+                    self.review_buffers.remove(&disk_path);
+                    self.tracked_files.remove(&disk_path);
+                    self.prune_unreferenced_blobs();
+                } else {
+                    self.buffer_read(buffer.clone(), cx);
+                }
+                cx.notify();
+                save
+            }
+            TrackedBufferStatus::Modified => {
+                let edits_to_restore = buffer.update(cx, |buffer, cx| {
+                    let mut buffer_row_ranges = buffer_ranges
+                        .into_iter()
+                        .map(|range| {
+                            range.start.to_point(buffer).row..range.end.to_point(buffer).row
+                        })
+                        .peekable();
+
+                    let mut edits_to_revert = Vec::new();
+                    let mut edits_for_undo = Vec::new();
+                    for edit in tracked_buffer.unreviewed_edits.edits() {
+                        let new_range = tracked_buffer
+                            .snapshot
+                            .anchor_before(Point::new(edit.new.start, 0))
+                            ..tracked_buffer.snapshot.anchor_after(cmp::min(
+                                Point::new(edit.new.end, 0),
+                                tracked_buffer.snapshot.max_point(),
+                            ));
+                        let new_row_range = new_range.start.to_point(buffer).row
+                            ..new_range.end.to_point(buffer).row;
+
+                        let mut revert = false;
+                        while let Some(buffer_row_range) = buffer_row_ranges.peek() {
+                            if buffer_row_range.end < new_row_range.start {
+                                buffer_row_ranges.next();
+                            } else if buffer_row_range.start > new_row_range.end {
+                                break;
+                            } else {
+                                revert = true;
+                                break;
+                            }
+                        }
+
+                        if revert {
+                            let old_range = tracked_buffer
+                                .diff_base
+                                .point_to_offset(Point::new(edit.old.start, 0))
+                                ..tracked_buffer.diff_base.point_to_offset(cmp::min(
+                                    Point::new(edit.old.end, 0),
+                                    tracked_buffer.diff_base.max_point(),
+                                ));
+                            let old_text = tracked_buffer
+                                .diff_base
+                                .chunks_in_range(old_range)
+                                .collect::<String>();
+
+                            // Capture the agent's text before we revert it (for undo)
+                            let new_range_offset =
+                                new_range.start.to_offset(buffer)..new_range.end.to_offset(buffer);
+                            let agent_text =
+                                buffer.text_for_range(new_range_offset).collect::<String>();
+                            edits_for_undo.push((new_range.clone(), agent_text));
+
+                            edits_to_revert.push((new_range, old_text));
+                        }
+                    }
+
+                    buffer.edit(edits_to_revert, None, cx);
+                    edits_for_undo
+                });
+
+                if !edits_to_restore.is_empty() {
+                    undo_info = Some(PerBufferUndo {
+                        buffer: buffer.downgrade(),
+                        edits_to_restore,
+                        status: UndoBufferStatus::Modified,
+                    });
+                }
+
+                self.project
+                    .update(cx, |project, cx| project.save_buffer(buffer, cx))
+            }
+        };
+        (task, undo_info)
+    }
+
+    pub fn keep_all_edits(&mut self, cx: &mut Context<Self>) {
+        self.tracked_files.clear();
+        self.review_preparing.clear();
+        self.review_prepare_failed.clear();
+        for (_, buffer) in self.review_buffers.drain() {
+            self.tracked_buffers.remove(&buffer);
+        }
+        self.tracked_buffers
+            .retain(|_, tracked_buffer| match tracked_buffer.status {
+                TrackedBufferStatus::Deleted => false,
+                _ => {
+                    if let TrackedBufferStatus::Created { .. } = &mut tracked_buffer.status {
+                        tracked_buffer.status = TrackedBufferStatus::Modified;
+                    }
+                    tracked_buffer.unreviewed_edits.clear();
+                    tracked_buffer.diff_base = tracked_buffer.snapshot.as_rope().clone();
+                    tracked_buffer.schedule_diff_update(ChangeAuthor::User, cx);
+                    true
+                }
+            });
+        self.prune_unreferenced_blobs();
+
+        cx.notify();
+    }
+
+    pub fn reject_all_edits(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        // Clear any previous undo state before starting a new reject operation
+        self.last_reject_undo = None;
+
+        let mut undo_buffers = Vec::new();
+        let mut futures = Vec::new();
+
+        // Collect disk-tracked files first (zero-buffer disk rejection)
+        let disk_files: Vec<TrackedFile> = std::mem::take(&mut self.tracked_files)
+            .into_values()
+            .collect();
+        self.review_preparing.clear();
+        self.review_prepare_failed.clear();
+        for (_, buffer) in self.review_buffers.drain() {
+            self.tracked_buffers.remove(&buffer);
+        }
+
+        let mut disk_reject_ops = Vec::new();
+        for tracked in disk_files {
+            let restore_content = match &tracked.status {
+                TrackedFileStatus::Modified { base }
+                | TrackedFileStatus::Created {
+                    existing_base: Some(base),
+                }
+                | TrackedFileStatus::Deleted { base } => match self.snapshot_text(base) {
+                    Some(text) => Some(text),
+                    None => {
+                        log::warn!(
+                            "Skipping reject for {}: pre-change snapshot unavailable",
+                            tracked.abs_path.display()
+                        );
+                        continue;
+                    }
+                },
+                TrackedFileStatus::Created {
+                    existing_base: None,
+                } => None,
+            };
+            disk_reject_ops.push((tracked, restore_content));
+        }
+
+        // Also reject any live-tracked buffers (e.g., external ACP agents)
+        for buffer in self
+            .changed_buffers(cx)
+            .map(|(buffer, _)| buffer)
+            .collect::<Vec<_>>()
+        {
+            let buffer_ranges = vec![Anchor::min_max_range_for_buffer(
+                buffer.read(cx).remote_id(),
+            )];
+            let (reject_task, undo_info) = self.reject_edits_in_ranges(buffer, buffer_ranges, cx);
+
+            if let Some(undo) = undo_info {
+                undo_buffers.push(undo);
+            }
+
+            futures.push(async move {
+                reject_task.await.log_err();
+            });
+        }
+
+        if disk_reject_ops.is_empty() {
+            if !undo_buffers.is_empty() {
+                self.last_reject_undo = Some(LastRejectUndo {
+                    buffers: undo_buffers,
+                    files: Vec::new(),
+                });
+            }
+            cx.notify();
+            let task = futures::future::join_all(futures);
+            return cx.background_spawn(async move {
+                task.await;
+            });
+        }
+
+        let fs = self.project.read(cx).fs().clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut undo_files = Vec::with_capacity(disk_reject_ops.len());
+            for (tracked, restore_content) in disk_reject_ops {
+                let current_disk_text: Option<Arc<str>> = match fs.load(&tracked.abs_path).await {
+                    Ok(text) => Some(Arc::from(text)),
+                    Err(_) => None,
+                };
+                match restore_content {
+                    Some(original) => {
+                        if let Some(parent) = tracked.abs_path.parent() {
+                            fs.create_dir(parent).await.log_err();
+                        }
+                        if fs
+                            .atomic_write(tracked.abs_path.clone(), original.to_string())
+                            .await
+                            .log_err()
+                            .is_some()
+                        {
+                            undo_files.push(PerFileUndo {
+                                abs_path: tracked.abs_path,
+                                project_path: tracked.project_path,
+                                content_to_restore: current_disk_text,
+                                status: tracked.status,
+                                diff_stats: tracked.diff_stats,
+                                last_written_hash: tracked.last_written_hash,
+                            });
+                        }
+                    }
+                    None => {
+                        let matches_agent_write = match (
+                            current_disk_text.as_deref(),
+                            tracked.last_written_hash.as_deref(),
+                        ) {
+                            (Some(current), Some(expected_hash)) => {
+                                sha256_hex(current.as_bytes()) == expected_hash
+                            }
+                            _ => false,
+                        };
+                        if matches_agent_write
+                            && fs
+                                .remove_file(
+                                    &tracked.abs_path,
+                                    RemoveOptions {
+                                        recursive: false,
+                                        ignore_if_not_exists: true,
+                                    },
+                                )
+                                .await
+                                .log_err()
+                                .is_some()
+                        {
+                            undo_files.push(PerFileUndo {
+                                abs_path: tracked.abs_path,
+                                project_path: tracked.project_path,
+                                content_to_restore: current_disk_text,
+                                status: tracked.status,
+                                diff_stats: tracked.diff_stats,
+                                last_written_hash: tracked.last_written_hash,
+                            });
+                        }
+                    }
+                }
+            }
+
+            futures::future::join_all(futures).await;
+
+            this.update(cx, |this, cx| {
+                if !undo_buffers.is_empty() || !undo_files.is_empty() {
+                    this.last_reject_undo = Some(LastRejectUndo {
+                        buffers: undo_buffers,
+                        files: undo_files,
+                    });
+                }
+                this.prune_unreferenced_blobs();
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+
+    pub fn has_pending_undo(&self) -> bool {
+        self.last_reject_undo.is_some()
+    }
+
+    pub fn set_last_reject_undo(&mut self, undo: LastRejectUndo) {
+        self.last_reject_undo = Some(undo);
+    }
+
+    /// Undoes the most recent reject operation, restoring the rejected agent changes.
+    /// This is a best-effort operation: if buffers have been closed or modified externally,
+    /// those buffers will be skipped.
+    pub fn undo_last_reject(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(undo) = self.last_reject_undo.take() else {
+            return Task::ready(());
+        };
+
+        let mut save_tasks = Vec::with_capacity(undo.buffers.len());
+
+        for per_buffer_undo in undo.buffers {
+            // Skip if the buffer entity has been deallocated
+            let Some(buffer) = per_buffer_undo.buffer.upgrade() else {
+                continue;
+            };
+
+            buffer.update(cx, |buffer, cx| {
+                let mut valid_edits = Vec::new();
+
+                for (anchor_range, text_to_restore) in per_buffer_undo.edits_to_restore {
+                    if anchor_range.start.buffer_id == buffer.remote_id()
+                        && anchor_range.end.buffer_id == buffer.remote_id()
+                    {
+                        valid_edits.push((anchor_range, text_to_restore));
+                    }
+                }
+
+                buffer.edit(valid_edits, None, cx);
+            });
+
+            if !self.tracked_buffers.contains_key(&buffer) {
+                self.buffer_edited(buffer.clone(), cx);
+            }
+
+            let save = self
+                .project
+                .update(cx, |project, cx| project.save_buffer(buffer, cx));
+            save_tasks.push(save);
+        }
+
+        let undo_files = undo.files;
+        if undo_files.is_empty() {
+            cx.notify();
+            return cx.background_spawn(async move {
+                futures::future::join_all(save_tasks).await;
+            });
+        }
+
+        let fs = self.project.read(cx).fs().clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut restored_files = Vec::with_capacity(undo_files.len());
+            for file_undo in undo_files {
+                match &file_undo.status {
+                    TrackedFileStatus::Deleted { .. } => {
+                        if fs
+                            .remove_file(
+                                &file_undo.abs_path,
+                                RemoveOptions {
+                                    recursive: false,
+                                    ignore_if_not_exists: true,
+                                },
+                            )
+                            .await
+                            .log_err()
+                            .is_some()
+                        {
+                            restored_files.push(file_undo);
+                        }
+                    }
+                    TrackedFileStatus::Modified { .. } | TrackedFileStatus::Created { .. } => {
+                        if let Some(content) = &file_undo.content_to_restore {
+                            if let Some(parent) = file_undo.abs_path.parent() {
+                                fs.create_dir(parent).await.log_err();
+                            }
+                            if fs
+                                .atomic_write(file_undo.abs_path.clone(), content.to_string())
+                                .await
+                                .log_err()
+                                .is_some()
+                            {
+                                restored_files.push(file_undo);
+                            }
+                        }
+                    }
+                }
+            }
+
+            futures::future::join_all(save_tasks).await;
+
+            this.update(cx, |this, cx| {
+                for file_undo in restored_files {
+                    this.tracked_files.insert(
+                        file_undo.abs_path.clone(),
+                        TrackedFile {
+                            abs_path: file_undo.abs_path,
+                            project_path: file_undo.project_path,
+                            status: file_undo.status,
+                            diff_stats: file_undo.diff_stats,
+                            last_written_hash: file_undo.last_written_hash,
+                        },
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+
+    /// Returns the set of buffers that contain edits that haven't been reviewed by the user.
+    pub fn changed_buffers(
+        &self,
+        cx: &App,
+    ) -> impl Iterator<Item = (Entity<Buffer>, Entity<BufferDiff>)> {
+        self.tracked_buffers
+            .iter()
+            .filter(|(_, tracked)| tracked.has_edits(cx))
+            .map(|(buffer, tracked)| (buffer.clone(), tracked.diff.clone()))
+    }
+
+    /// Returns the total number of lines added and removed across all unreviewed files.
+    pub fn diff_stats(&self, cx: &App) -> DiffStats {
+        self.changed_files_diff_stats(cx)
+    }
+
+    /// Iterate over buffers changed since last read or edited by the model
+    pub fn stale_buffers<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a Entity<Buffer>> {
+        self.tracked_buffers
+            .iter()
+            .filter(|(buffer, tracked)| {
+                let buffer = buffer.read(cx);
+
+                tracked.version != buffer.version
+                    && buffer
+                        .file()
+                        .is_some_and(|file| !file.disk_state().is_deleted())
+            })
+            .map(|(buffer, _)| buffer)
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffStats {
+    pub lines_added: u32,
+    pub lines_removed: u32,
+}
+
+impl DiffStats {
+    pub fn single_file(diff: &BufferDiff) -> Self {
+        let (lines_added, lines_removed) = diff.changed_row_counts();
+        DiffStats {
+            lines_added,
+            lines_removed,
+        }
+    }
+
+    pub fn all_files(
+        changed_buffers: impl IntoIterator<Item = (Entity<Buffer>, Entity<BufferDiff>)>,
+        cx: &App,
+    ) -> Self {
+        let mut total = DiffStats::default();
+        for (_, diff) in changed_buffers {
+            let stats = DiffStats::single_file(diff.read(cx));
+            total.lines_added += stats.lines_added;
+            total.lines_removed += stats.lines_removed;
+        }
+        total
+    }
+}
+
+fn apply_non_conflicting_edits(
+    patch: &Patch<u32>,
+    edits: Vec<Edit<u32>>,
+    old_text: &mut Rope,
+    new_text: &Rope,
+) -> bool {
+    let mut old_edits = patch.edits().iter().cloned().peekable();
+    let mut new_edits = edits.into_iter().peekable();
+    let mut applied_delta = 0i32;
+    let mut rebased_delta = 0i32;
+    let mut has_made_changes = false;
+
+    while let Some(mut new_edit) = new_edits.next() {
+        let mut conflict = false;
+
+        // Push all the old edits that are before this new edit or that intersect with it.
+        while let Some(old_edit) = old_edits.peek() {
+            if new_edit.old.end < old_edit.new.start
+                || (!old_edit.new.is_empty() && new_edit.old.end == old_edit.new.start)
+            {
+                break;
+            } else if new_edit.old.start > old_edit.new.end
+                || (!old_edit.new.is_empty() && new_edit.old.start == old_edit.new.end)
+            {
+                let old_edit = old_edits.next().unwrap();
+                rebased_delta += old_edit.new_len() as i32 - old_edit.old_len() as i32;
+            } else {
+                conflict = true;
+                if new_edits
+                    .peek()
+                    .is_some_and(|next_edit| next_edit.old.overlaps(&old_edit.new))
+                {
+                    new_edit = new_edits.next().unwrap();
+                } else {
+                    let old_edit = old_edits.next().unwrap();
+                    rebased_delta += old_edit.new_len() as i32 - old_edit.old_len() as i32;
+                }
+            }
+        }
+
+        if !conflict {
+            // This edit doesn't intersect with any old edit, so we can apply it to the old text.
+            new_edit.old.start = (new_edit.old.start as i32 + applied_delta - rebased_delta) as u32;
+            new_edit.old.end = (new_edit.old.end as i32 + applied_delta - rebased_delta) as u32;
+            let old_bytes = old_text.point_to_offset(Point::new(new_edit.old.start, 0))
+                ..old_text.point_to_offset(cmp::min(
+                    Point::new(new_edit.old.end, 0),
+                    old_text.max_point(),
+                ));
+            let new_bytes = new_text.point_to_offset(Point::new(new_edit.new.start, 0))
+                ..new_text.point_to_offset(cmp::min(
+                    Point::new(new_edit.new.end, 0),
+                    new_text.max_point(),
+                ));
+
+            old_text.replace(
+                old_bytes,
+                &new_text.chunks_in_range(new_bytes).collect::<String>(),
+            );
+            applied_delta += new_edit.new_len() as i32 - new_edit.old_len() as i32;
+            has_made_changes = true;
+        }
+    }
+    has_made_changes
+}
+
+fn diff_snapshots(
+    old_snapshot: &text::BufferSnapshot,
+    new_snapshot: &text::BufferSnapshot,
+) -> Vec<Edit<u32>> {
+    let mut edits = new_snapshot
+        .edits_since::<Point>(&old_snapshot.version)
+        .map(|edit| point_to_row_edit(edit, old_snapshot.as_rope(), new_snapshot.as_rope()))
+        .peekable();
+    let mut row_edits = Vec::new();
+    while let Some(mut edit) = edits.next() {
+        while let Some(next_edit) = edits.peek() {
+            if edit.old.end >= next_edit.old.start {
+                edit.old.end = next_edit.old.end;
+                edit.new.end = next_edit.new.end;
+                edits.next();
+            } else {
+                break;
+            }
+        }
+        row_edits.push(edit);
+    }
+    row_edits
+}
+
+fn point_to_row_edit(edit: Edit<Point>, old_text: &Rope, new_text: &Rope) -> Edit<u32> {
+    if edit.old.start.column == old_text.line_len(edit.old.start.row)
+        && new_text
+            .chars_at(new_text.point_to_offset(edit.new.start))
+            .next()
+            == Some('\n')
+        && edit.old.start != old_text.max_point()
+    {
+        Edit {
+            old: edit.old.start.row + 1..edit.old.end.row + 1,
+            new: edit.new.start.row + 1..edit.new.end.row + 1,
+        }
+    } else if edit.old.start.column == 0 && edit.old.end.column == 0 && edit.new.end.column == 0 {
+        Edit {
+            old: edit.old.start.row..edit.old.end.row,
+            new: edit.new.start.row..edit.new.end.row,
+        }
+    } else {
+        Edit {
+            old: edit.old.start.row..edit.old.end.row + 1,
+            new: edit.new.start.row..edit.new.end.row + 1,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ChangeAuthor {
+    User,
+    Agent,
+}
+
+#[derive(Debug)]
+enum TrackedBufferStatus {
+    Created { existing_file_content: Option<Rope> },
+    Modified,
+    Deleted,
+}
+
+pub struct TrackedBuffer {
+    buffer: Entity<Buffer>,
+    diff_base: Rope,
+    unreviewed_edits: Patch<u32>,
+    status: TrackedBufferStatus,
+    version: clock::Global,
+    diff: Entity<BufferDiff>,
+    snapshot: text::BufferSnapshot,
+    diff_update: mpsc::UnboundedSender<(ChangeAuthor, text::BufferSnapshot)>,
+    _open_lsp_handle: Option<OpenLspBufferHandle>,
+    _maintain_diff: Task<()>,
+    _subscription: Subscription,
+    disk_tracked_path: Option<PathBuf>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Strips a leading UTF-8 BOM and normalizes line endings to LF for `BufferDiff` and `DiffStats`
+/// while disk snapshots themselves preserve original BOM and CRLF/CR bytes verbatim.
+fn normalize_for_buffer_diff(text: &str) -> String {
+    let mut normalized = text.strip_prefix('\u{FEFF}').unwrap_or(text).to_string();
+    LineEnding::normalize(&mut normalized);
+    normalized
+}
+
+fn restore_disk_format_for_buffer(text: &str, has_bom: bool, line_ending: LineEnding) -> String {
+    let mut result = String::with_capacity(text.len() + if has_bom { 3 } else { 0 });
+    if has_bom {
+        result.push('\u{FEFF}');
+    }
+    match line_ending {
+        LineEnding::Windows => {
+            for (index, line) in text.split('\n').enumerate() {
+                if index > 0 {
+                    result.push_str("\r\n");
+                }
+                result.push_str(line);
+            }
+        }
+        LineEnding::Unix => result.push_str(text),
+    }
+    result
+}
+
+fn compute_diff_stats(old_text: &str, new_text: &str) -> DiffStats {
+    if old_text == new_text {
+        return DiffStats::default();
+    }
+    let old_norm = normalize_for_buffer_diff(old_text);
+    let new_norm = normalize_for_buffer_diff(new_text);
+    if old_norm == new_norm {
+        return DiffStats::default();
+    }
+    let mut lines_added = 0u32;
+    let mut lines_removed = 0u32;
+    for (old_rows, new_rows) in language::line_diff(&old_norm, &new_norm) {
+        lines_removed += old_rows.end.saturating_sub(old_rows.start);
+        lines_added += new_rows.end.saturating_sub(new_rows.start);
+    }
+    DiffStats {
+        lines_added,
+        lines_removed,
+    }
+}
+
+impl TrackedBuffer {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diff(&self) -> &Entity<BufferDiff> {
+        &self.diff
+    }
+
+    fn has_edits(&self, cx: &App) -> bool {
+        self.diff
+            .read(cx)
+            .snapshot(cx)
+            .hunks(self.buffer.read(cx))
+            .next()
+            .is_some()
+    }
+
+    fn schedule_diff_update(&self, author: ChangeAuthor, cx: &App) {
+        self.diff_update
+            .unbounded_send((author, self.buffer.read(cx).text_snapshot()))
+            .ok();
+    }
+}
+
+pub struct ChangedBuffer {
+    pub diff: Entity<BufferDiff>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buffer_diff::DiffHunkStatusKind;
+    use gpui::TestAppContext;
+    use indoc::indoc;
+    use language::Point;
+    use project::{FakeFs, Fs, Project, RemoveOptions};
+    use rand::prelude::*;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::env;
+    use util::{RandomCharIter, path};
+
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
+        zlog::init_test();
+    }
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_keep_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap()
+            });
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(4, 2)..Point::new(4, 3), "O")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndEf\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(2, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(4, 3),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno".into(),
+                    }
+                ],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), Point::new(3, 0)..Point::new(4, 3), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(2, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\n".into(),
+                }],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), Point::new(0, 0)..Point::new(4, 3), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_deletions(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({"file": "abc\ndef\nghi\njkl\nmno\npqr"}),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 0)..Point::new(2, 0), "")], None, cx)
+                    .unwrap();
+                buffer.finalize_last_transaction();
+            });
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(3, 0)..Point::new(4, 0), "")], None, cx)
+                    .unwrap();
+                buffer.finalize_last_transaction();
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\nghi\njkl\npqr"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(1, 0),
+                        diff_status: DiffHunkStatusKind::Deleted,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(3, 0)..Point::new(3, 0),
+                        diff_status: DiffHunkStatusKind::Deleted,
+                        old_text: "mno\n".into(),
+                    }
+                ],
+            )]
+        );
+
+        buffer.update(cx, |buffer, cx| buffer.undo(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\nghi\njkl\nmno\npqr"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(1, 0),
+                    diff_status: DiffHunkStatusKind::Deleted,
+                    old_text: "def\n".into(),
+                }],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), Point::new(1, 0)..Point::new(1, 0), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_overlapping_user_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 2)..Point::new(2, 3), "F\nGHI")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndeF\nGHI\njkl\nmno"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(3, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\nghi\n".into(),
+                }],
+            )]
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [
+                    (Point::new(0, 2)..Point::new(0, 2), "X"),
+                    (Point::new(3, 0)..Point::new(3, 0), "Y"),
+                ],
+                None,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abXc\ndeF\nGHI\nYjkl\nmno"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(3, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\nghi\n".into(),
+                }],
+            )]
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(1, 1)..Point::new(1, 1), "Z")], None, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abXc\ndZeF\nGHI\nYjkl\nmno"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(1, 0)..Point::new(3, 0),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "def\nghi\n".into(),
+                }],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), Point::new(0, 0)..Point::new(1, 0), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_creating_files(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("lorem", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 5),
+                    diff_status: DiffHunkStatusKind::Added,
+                    old_text: "".into(),
+                }],
+            )]
+        );
+
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "X")], None, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 6),
+                    diff_status: DiffHunkStatusKind::Added,
+                    old_text: "".into(),
+                }],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), 0..5, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_overwriting_files(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "file1": "Lorem ipsum dolor"
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("sit amet consecteur", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 19),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "Lorem ipsum dolor".into(),
+                }],
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], cx);
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _cx| buffer.text()),
+            "Lorem ipsum dolor"
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_overwriting_file_counts_removed_lines(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "file1": "line1\nline2\nline3\n"
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("new1\nnew2\n", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // Overwriting an existing file must count the replaced lines as removed,
+        // not treat the whole file as added (+2 -0 would be the bug).
+        assert_eq!(
+            action_log.read_with(cx, |log, cx| log.diff_stats(cx)),
+            DiffStats {
+                lines_added: 2,
+                lines_removed: 3,
+            }
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_overwriting_previously_edited_files(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "file1": "Lorem ipsum dolor"
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.append(" sit amet consecteur", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 37),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "Lorem ipsum dolor".into(),
+                }],
+            )]
+        );
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("rewritten", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 9),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "Lorem ipsum dolor".into(),
+                }],
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(buffer.clone(), vec![2..5], cx);
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _cx| buffer.text()),
+            "Lorem ipsum dolor"
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_deleting_files(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({"file1": "lorem\n", "file2": "ipsum\n"}),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let file1_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+        let file2_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file2", cx))
+            .unwrap();
+
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let buffer1 = project
+            .update(cx, |project, cx| {
+                project.open_buffer(file1_path.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let buffer2 = project
+            .update(cx, |project, cx| {
+                project.open_buffer(file2_path.clone(), cx)
+            })
+            .await
+            .unwrap();
+
+        action_log.update(cx, |log, cx| log.will_delete_buffer(buffer1.clone(), cx));
+        action_log.update(cx, |log, cx| log.will_delete_buffer(buffer2.clone(), cx));
+        project
+            .update(cx, |project, cx| {
+                project.delete_file(file1_path.clone(), cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        project
+            .update(cx, |project, cx| {
+                project.delete_file(file2_path.clone(), cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![
+                (
+                    buffer1.clone(),
+                    vec![HunkStatus {
+                        range: Point::new(0, 0)..Point::new(0, 0),
+                        diff_status: DiffHunkStatusKind::Deleted,
+                        old_text: "lorem\n".into(),
+                    }]
+                ),
+                (
+                    buffer2.clone(),
+                    vec![HunkStatus {
+                        range: Point::new(0, 0)..Point::new(0, 0),
+                        diff_status: DiffHunkStatusKind::Deleted,
+                        old_text: "ipsum\n".into(),
+                    }],
+                )
+            ]
+        );
+
+        // Simulate file1 being recreated externally.
+        fs.insert_file(path!("/dir/file1"), "LOREM".as_bytes().to_vec())
+            .await;
+
+        // Simulate file2 being recreated by a tool.
+        let buffer2 = project
+            .update(cx, |project, cx| project.open_buffer(file2_path, cx))
+            .await
+            .unwrap();
+        action_log.update(cx, |log, cx| log.buffer_created(buffer2.clone(), cx));
+        buffer2.update(cx, |buffer, cx| buffer.set_text("IPSUM", cx));
+        action_log.update(cx, |log, cx| log.buffer_edited(buffer2.clone(), cx));
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer2.clone(), cx))
+            .await
+            .unwrap();
+
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer2.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 5),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "ipsum\n".into(),
+                }],
+            )]
+        );
+
+        // Simulate file2 being deleted externally.
+        fs.remove_file(path!("/dir/file2").as_ref(), RemoveOptions::default())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_reject_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E\nXYZ")], None, cx)
+                    .unwrap()
+            });
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(5, 2)..Point::new(5, 3), "O")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndE\nXYZf\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(3, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(5, 0)..Point::new(5, 3),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno".into(),
+                    }
+                ],
+            )]
+        );
+
+        // If the rejected range doesn't overlap with any hunk, we ignore it.
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(4, 0)..Point::new(4, 0)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndE\nXYZf\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(3, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(5, 0)..Point::new(5, 3),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno".into(),
+                    }
+                ],
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..Point::new(1, 0)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndef\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(4, 0)..Point::new(4, 3),
+                    diff_status: DiffHunkStatusKind::Modified,
+                    old_text: "mno".into(),
+                }],
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(4, 0)..Point::new(4, 0)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndef\nghi\njkl\nmno"
+        );
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_reject_multiple_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi\njkl\nmno"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E\nXYZ")], None, cx)
+                    .unwrap()
+            });
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(5, 2)..Point::new(5, 3), "O")], None, cx)
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndE\nXYZf\nghi\njkl\nmnO"
+        );
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(1, 0)..Point::new(3, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "def\n".into(),
+                    },
+                    HunkStatus {
+                        range: Point::new(5, 0)..Point::new(5, 3),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "mno".into(),
+                    }
+                ],
+            )]
+        );
+
+        action_log.update(cx, |log, cx| {
+            let range_1 = buffer.read(cx).anchor_before(Point::new(0, 0))
+                ..buffer.read(cx).anchor_before(Point::new(1, 0));
+            let range_2 = buffer.read(cx).anchor_before(Point::new(5, 0))
+                ..buffer.read(cx).anchor_before(Point::new(5, 3));
+
+            let (task, _) = log.reject_edits_in_ranges(buffer.clone(), vec![range_1, range_2], cx);
+            task.detach();
+            assert_eq!(
+                buffer.read_with(cx, |buffer, _| buffer.text()),
+                "abc\ndef\nghi\njkl\nmno"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndef\nghi\njkl\nmno"
+        );
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_reject_deleted_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "content"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path.clone(), cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.will_delete_buffer(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.delete_file(file_path.clone(), cx))
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!fs.is_file(path!("/dir/file").as_ref()).await);
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 0),
+                    diff_status: DiffHunkStatusKind::Deleted,
+                    old_text: "content".into(),
+                }]
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..Point::new(0, 0)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "content");
+        assert!(fs.is_file(path!("/dir/file").as_ref()).await);
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_reject_created_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("content", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![HunkStatus {
+                    range: Point::new(0, 0)..Point::new(0, 7),
+                    diff_status: DiffHunkStatusKind::Added,
+                    old_text: "".into(),
+                }],
+            )]
+        );
+
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..Point::new(0, 11)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!fs.is_file(path!("/dir/new_file").as_ref()).await);
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_reject_created_file_with_user_edits(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        // AI creates file with initial content
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("ai content", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+
+        cx.run_until_parked();
+
+        // User makes additional edits
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(10..10, "\nuser added this line")], None, cx);
+            });
+        });
+
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+
+        // Reject all
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..Point::new(100, 0)],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // File should still contain all the content
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+
+        let content = buffer.read_with(cx, |buffer, _| buffer.text());
+        assert_eq!(content, "ai content\nuser added this line");
+    }
+
+    #[gpui::test]
+    async fn test_reject_after_accepting_hunk_on_created_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path.clone(), cx))
+            .await
+            .unwrap();
+
+        // AI creates file with initial content
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("ai content v1", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(unreviewed_hunks(&action_log, cx), vec![]);
+
+        // User accepts the single hunk
+        action_log.update(cx, |log, cx| {
+            let buffer_range = Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id());
+            log.keep_edits_in_range(buffer.clone(), buffer_range, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+
+        // AI modifies the file
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| buffer.set_text("ai content v2", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(unreviewed_hunks(&action_log, cx), vec![]);
+
+        // User rejects the hunk
+        action_log
+            .update(cx, |log, cx| {
+                let (task, _) = log.reject_edits_in_ranges(
+                    buffer.clone(),
+                    vec![Anchor::min_max_range_for_buffer(
+                        buffer.read(cx).remote_id(),
+                    )],
+                    cx,
+                );
+                task
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await,);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "ai content v1"
+        );
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_reject_edits_on_previously_accepted_created_file(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path.clone(), cx))
+            .await
+            .unwrap();
+
+        // AI creates file with initial content
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("ai content v1", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        // User clicks "全部接受"
+        action_log.update(cx, |log, cx| log.keep_all_edits(cx));
+        cx.run_until_parked();
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]); // Hunks are cleared
+
+        // AI modifies file again
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| buffer.set_text("ai content v2", cx));
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(unreviewed_hunks(&action_log, cx), vec![]);
+
+        // User clicks "全部拒绝"
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(cx))
+            .await;
+        cx.run_until_parked();
+        assert!(fs.is_file(path!("/dir/new_file").as_ref()).await);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "ai content v1"
+        );
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test(iterations = 100)]
+    async fn test_random_diffs(mut rng: StdRng, cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let operations = env::var("OPERATIONS")
+            .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
+            .unwrap_or(20);
+
+        let text = RandomCharIter::new(&mut rng).take(50).collect::<String>();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": text})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+
+        for _ in 0..operations {
+            match rng.random_range(0..100) {
+                0..25 => {
+                    action_log.update(cx, |log, cx| {
+                        let range = buffer.read(cx).random_byte_range(0, &mut rng);
+                        log::info!("keeping edits in range {:?}", range);
+                        log.keep_edits_in_range(buffer.clone(), range, cx)
+                    });
+                }
+                25..50 => {
+                    action_log
+                        .update(cx, |log, cx| {
+                            let range = buffer.read(cx).random_byte_range(0, &mut rng);
+                            log::info!("rejecting edits in range {:?}", range);
+                            let (task, _) =
+                                log.reject_edits_in_ranges(buffer.clone(), vec![range], cx);
+                            task
+                        })
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let is_agent_edit = rng.random_bool(0.5);
+                    if is_agent_edit {
+                        log::info!("agent edit");
+                    } else {
+                        log::info!("user edit");
+                    }
+                    cx.update(|cx| {
+                        buffer.update(cx, |buffer, cx| buffer.randomly_edit(&mut rng, 1, cx));
+                        if is_agent_edit {
+                            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+                        }
+                    });
+                }
+            }
+
+            if rng.random_bool(0.2) {
+                quiesce(&action_log, &buffer, cx);
+            }
+        }
+
+        quiesce(&action_log, &buffer, cx);
+
+        fn quiesce(
+            action_log: &Entity<ActionLog>,
+            buffer: &Entity<Buffer>,
+            cx: &mut TestAppContext,
+        ) {
+            log::info!("quiescing...");
+            cx.run_until_parked();
+            action_log.update(cx, |log, cx| {
+                let tracked_buffer = log.tracked_buffers.get(buffer).unwrap();
+                let mut old_text = tracked_buffer.diff_base.clone();
+                let new_text = buffer.read(cx).as_rope();
+                for edit in tracked_buffer.unreviewed_edits.edits() {
+                    let old_start = old_text.point_to_offset(Point::new(edit.new.start, 0));
+                    let old_end = old_text.point_to_offset(cmp::min(
+                        Point::new(edit.new.start + edit.old_len(), 0),
+                        old_text.max_point(),
+                    ));
+                    old_text.replace(
+                        old_start..old_end,
+                        &new_text.slice_rows(edit.new.clone()).to_string(),
+                    );
+                }
+                pretty_assertions::assert_eq!(old_text.to_string(), new_text.to_string());
+            })
+        }
+    }
+
+    #[gpui::test]
+    async fn test_keep_edits_on_commit(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "a\nb\nc\nd\ne\nf\ng\nh\ni\nj",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj".into())],
+            "0000000",
+        );
+        cx.run_until_parked();
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(path!("/project/file.txt"), cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit(
+                    [
+                        // Edit at the very start: a -> A
+                        (Point::new(0, 0)..Point::new(0, 1), "A"),
+                        // Deletion in the middle: remove lines d and e
+                        (Point::new(3, 0)..Point::new(5, 0), ""),
+                        // Modification: g -> GGG
+                        (Point::new(6, 0)..Point::new(6, 1), "GGG"),
+                        // Addition: insert new line after h
+                        (Point::new(7, 1)..Point::new(7, 1), "\nNEW"),
+                        // Edit the very last character: j -> J
+                        (Point::new(9, 0)..Point::new(9, 1), "J"),
+                    ],
+                    None,
+                    cx,
+                );
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(0, 0)..Point::new(1, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "a\n".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(3, 0)..Point::new(3, 0),
+                        diff_status: DiffHunkStatusKind::Deleted,
+                        old_text: "d\ne\n".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(5, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "g\n".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(6, 0)..Point::new(7, 0),
+                        diff_status: DiffHunkStatusKind::Added,
+                        old_text: "".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(8, 0)..Point::new(8, 1),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "j".into()
+                    }
+                ]
+            )]
+        );
+
+        // Simulate a git commit that matches some edits but not others:
+        // - Accepts the first edit (a -> A)
+        // - Accepts the deletion (remove d and e)
+        // - Makes a different change to g (g -> G instead of GGG)
+        // - Ignores the NEW line addition
+        // - Ignores the last line edit (j stays as j)
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "A\nb\nc\nf\nG\nh\ni\nj".into())],
+            "0000001",
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer.clone(),
+                vec![
+                    HunkStatus {
+                        range: Point::new(4, 0)..Point::new(5, 0),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "g\n".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(6, 0)..Point::new(7, 0),
+                        diff_status: DiffHunkStatusKind::Added,
+                        old_text: "".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(8, 0)..Point::new(8, 1),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "j".into()
+                    }
+                ]
+            )]
+        );
+
+        // Make another commit that accepts the NEW line but with different content
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "A\nb\nc\nf\nGGG\nh\nDIFFERENT\ni\nj".into())],
+            "0000002",
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![(
+                buffer,
+                vec![
+                    HunkStatus {
+                        range: Point::new(6, 0)..Point::new(7, 0),
+                        diff_status: DiffHunkStatusKind::Added,
+                        old_text: "".into()
+                    },
+                    HunkStatus {
+                        range: Point::new(8, 0)..Point::new(8, 1),
+                        diff_status: DiffHunkStatusKind::Modified,
+                        old_text: "j".into()
+                    }
+                ]
+            )]
+        );
+
+        // Final commit that accepts all remaining edits
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "A\nb\nc\nf\nGGG\nh\nNEW\ni\nJ".into())],
+            "0000003",
+        );
+        cx.run_until_parked();
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    #[gpui::test]
+    async fn test_keep_edits_on_commit_with_shifted_diff_boundaries(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let initial_text = indoc! {"
+            use crate::{Alpha, Beta};
+
+            fn keep() {
+                work();
+            }
+
+            fn remove() {
+                work();
+            }
+
+            fn after() {
+                work();
+            }
+        "};
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.rs": initial_text,
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.rs", initial_text.into())],
+            "0000000",
+        );
+        cx.run_until_parked();
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(path!("/project/file.rs"), cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let final_text = indoc! {"
+            use crate::{Alpha};
+
+            fn keep() {
+                work();
+            }
+
+            fn after() {
+                work();
+            }
+        "};
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.set_text(final_text, cx);
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+        assert!(!unreviewed_hunks(&action_log, cx).is_empty());
+
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.rs", final_text.into())],
+            "0000001",
+        );
+        cx.run_until_parked();
+
+        assert_eq!(unreviewed_hunks(&action_log, cx), vec![]);
+    }
+
+    /// Regression test: when head_commit updates before the BufferDiff's base
+    /// text does, an intermediate DiffChanged (e.g. from a buffer-edit diff
+    /// recalculation) must NOT consume the commit signal.  The subscription
+    /// should only fire once the base text itself has changed.
+    #[gpui::test]
+    async fn test_keep_edits_on_commit_with_stale_diff_changed(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "aaa\nbbb\nccc\nddd\neee",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "aaa\nbbb\nccc\nddd\neee".into())],
+            "0000000",
+        );
+        cx.run_until_parked();
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path(path!("/project/file.txt"), cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        // Agent makes an edit: bbb -> BBB
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(Point::new(1, 0)..Point::new(1, 3), "BBB")], None, cx);
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        // Verify the edit is tracked
+        let hunks = unreviewed_hunks(&action_log, cx);
+        assert_eq!(hunks.len(), 1);
+        let hunk = &hunks[0].1;
+        assert_eq!(hunk.len(), 1);
+        assert_eq!(hunk[0].old_text, "bbb\n");
+
+        // Simulate the race condition: update only the HEAD SHA first,
+        // without changing the committed file contents. This is analogous
+        // to compute_snapshot updating head_commit before
+        // reload_buffer_diff_bases has loaded the new base text.
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state.refs.insert("HEAD".into(), "0000001".into());
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Make a user edit (on a different line) to trigger a buffer diff
+        // recalculation.  This fires DiffChanged while the BufferDiff base
+        // text is still the OLD text.  With the old head_commit-based
+        // subscription this would "consume" the commit detection.
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(Point::new(3, 0)..Point::new(3, 3), "DDD")], None, cx);
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        // Now update the committed file contents to match the buffer
+        // (the agent edit was committed). Keep the same SHA so head_commit
+        // does NOT change again — this is the second half of the race.
+        {
+            use git::repository::repo_path;
+            fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+                state
+                    .head_contents
+                    .insert(repo_path("file.txt"), "aaa\nBBB\nccc\nDDD\neee".into());
+            })
+            .unwrap();
+        }
+        cx.run_until_parked();
+
+        // The agent's edit (bbb -> BBB) should be accepted because the
+        // committed content now matches. Only the user edit (ddd -> DDD)
+        // should remain, but since the user edit is tracked as coming from
+        // the user (ChangeAuthor::User) it would have been rebased into
+        // the diff base already. So no unreviewed hunks should remain.
+        assert_eq!(
+            unreviewed_hunks(&action_log, cx),
+            vec![],
+            "agent edits should have been accepted after the base text update"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_undo_last_reject(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "file1": "abc\ndef\nghi"
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file1", cx))
+            .unwrap();
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        // Track the buffer and make an agent edit
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit(
+                        [(Point::new(1, 0)..Point::new(1, 3), "AGENT_EDIT")],
+                        None,
+                        cx,
+                    )
+                    .unwrap()
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        // Verify the agent edit is there
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\nAGENT_EDIT\nghi"
+        );
+        assert!(!unreviewed_hunks(&action_log, cx).is_empty());
+
+        // Reject all edits
+        action_log
+            .update(cx, |log, cx| log.reject_all_edits(cx))
+            .await;
+        cx.run_until_parked();
+
+        // Verify the buffer is back to original
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\ndef\nghi"
+        );
+        assert!(unreviewed_hunks(&action_log, cx).is_empty());
+
+        // Verify undo state is available
+        assert!(action_log.read_with(cx, |log, _| log.has_pending_undo()));
+
+        // Undo the reject
+        action_log
+            .update(cx, |log, cx| log.undo_last_reject(cx))
+            .await;
+
+        cx.run_until_parked();
+
+        // Verify the agent edit is restored
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "abc\nAGENT_EDIT\nghi"
+        );
+
+        // Verify undo state is cleared
+        assert!(!action_log.read_with(cx, |log, _| log.has_pending_undo()));
+    }
+
+    #[gpui::test]
+    async fn test_linked_action_log_buffer_read(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello world"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+        });
+
+        // Neither log considers the buffer stale immediately after reading it.
+        let child_stale = cx.read(|cx| {
+            child_log
+                .read(cx)
+                .stale_buffers(cx)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let parent_stale = cx.read(|cx| {
+            parent_log
+                .read(cx)
+                .stale_buffers(cx)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert!(child_stale.is_empty());
+        assert!(parent_stale.is_empty());
+
+        // Simulate a user edit after the agent read the file.
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..5, "goodbye")], None, cx).unwrap();
+            });
+        });
+        cx.run_until_parked();
+
+        // Both child and parent should see the buffer as stale because both tracked
+        // it at the pre-edit version via buffer_read forwarding.
+        let child_stale = cx.read(|cx| {
+            child_log
+                .read(cx)
+                .stale_buffers(cx)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let parent_stale = cx.read(|cx| {
+            parent_log
+                .read(cx)
+                .stale_buffers(cx)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(child_stale, vec![buffer.clone()]);
+        assert_eq!(parent_stale, vec![buffer]);
+    }
+
+    #[gpui::test]
+    async fn test_linked_action_log_buffer_edited(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 0)..Point::new(1, 3), "DEF")], None, cx)
+                    .unwrap();
+            });
+            child_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        let expected_hunks = vec![(
+            buffer,
+            vec![HunkStatus {
+                range: Point::new(1, 0)..Point::new(2, 0),
+                diff_status: DiffHunkStatusKind::Modified,
+                old_text: "def\n".into(),
+            }],
+        )];
+        assert_eq!(
+            unreviewed_hunks(&child_log, cx),
+            expected_hunks,
+            "子日志应追踪智能体编辑"
+        );
+        assert_eq!(
+            unreviewed_hunks(&parent_log, cx),
+            expected_hunks,
+            "父日志也应通过链接日志转发追踪智能体编辑"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_linked_action_log_buffer_created(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/new_file", cx)
+            })
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("hello", cx));
+            child_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let expected_hunks = vec![(
+            buffer.clone(),
+            vec![HunkStatus {
+                range: Point::new(0, 0)..Point::new(0, 5),
+                diff_status: DiffHunkStatusKind::Added,
+                old_text: "".into(),
+            }],
+        )];
+        assert_eq!(
+            unreviewed_hunks(&child_log, cx),
+            expected_hunks,
+            "子日志应追踪创建的文件"
+        );
+        assert_eq!(
+            unreviewed_hunks(&parent_log, cx),
+            expected_hunks,
+            "父日志也应通过链接日志转发追踪创建的文件"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_linked_action_log_will_delete_buffer(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path.clone(), cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.will_delete_buffer(buffer.clone(), cx));
+        });
+        project
+            .update(cx, |project, cx| project.delete_file(file_path, cx))
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let expected_hunks = vec![(
+            buffer.clone(),
+            vec![HunkStatus {
+                range: Point::new(0, 0)..Point::new(0, 0),
+                diff_status: DiffHunkStatusKind::Deleted,
+                old_text: "hello\n".into(),
+            }],
+        )];
+        assert_eq!(
+            unreviewed_hunks(&child_log, cx),
+            expected_hunks,
+            "子日志应追踪删除的文件"
+        );
+        assert_eq!(
+            unreviewed_hunks(&parent_log, cx),
+            expected_hunks,
+            "父日志也应通过链接日志转发追踪删除的文件"
+        );
+    }
+
+    /// Simulates the subagent scenario: two child logs linked to the same parent, each
+    /// editing a different file. The parent accumulates all edits while each child
+    /// only sees its own.
+    #[gpui::test]
+    async fn test_linked_action_log_independent_tracking(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "file_a": "content of a",
+                "file_b": "content of b",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log_1 =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+        let child_log_2 =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_a_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/file_a", cx)
+            })
+            .unwrap();
+        let file_b_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("dir/file_b", cx)
+            })
+            .unwrap();
+        let buffer_a = project
+            .update(cx, |project, cx| project.open_buffer(file_a_path, cx))
+            .await
+            .unwrap();
+        let buffer_b = project
+            .update(cx, |project, cx| project.open_buffer(file_b_path, cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            child_log_1.update(cx, |log, cx| log.buffer_read(buffer_a.clone(), cx));
+            buffer_a.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "MODIFIED: ")], None, cx).unwrap();
+            });
+            child_log_1.update(cx, |log, cx| log.buffer_edited(buffer_a.clone(), cx));
+
+            child_log_2.update(cx, |log, cx| log.buffer_read(buffer_b.clone(), cx));
+            buffer_b.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "已修改: ")], None, cx).unwrap();
+            });
+            child_log_2.update(cx, |log, cx| log.buffer_edited(buffer_b.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        let child_1_changed: Vec<_> = cx.read(|cx| {
+            child_log_1
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, _)| buffer)
+                .collect()
+        });
+        let child_2_changed: Vec<_> = cx.read(|cx| {
+            child_log_2
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, _)| buffer)
+                .collect()
+        });
+        let parent_changed: Vec<_> = cx.read(|cx| {
+            parent_log
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, _)| buffer)
+                .collect()
+        });
+
+        assert_eq!(
+            child_1_changed,
+            vec![buffer_a.clone()],
+            "子日志 1 应仅追踪 file_a"
+        );
+        assert_eq!(
+            child_2_changed,
+            vec![buffer_b.clone()],
+            "子日志 2 应仅追踪 file_b"
+        );
+        assert_eq!(parent_changed.len(), 2, "parent should track both files");
+        assert!(
+            parent_changed.contains(&buffer_a) && parent_changed.contains(&buffer_b),
+            "父日志应同时包含 buffer_a 和 buffer_b"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_read_time_recorded_on_buffer_read(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello world"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let abs_path = PathBuf::from(path!("/dir/file"));
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "buffer_read 之前 file_read_time 应为 None"
+        );
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+        });
+
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_some()),
+            "buffer_read 之后应记录 file_read_time"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_read_time_recorded_on_buffer_edited(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello world"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let abs_path = PathBuf::from(path!("/dir/file"));
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "buffer_edited 之前 file_read_time 应为 None"
+        );
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_some()),
+            "buffer_edited 之后应记录 file_read_time"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_read_time_recorded_on_buffer_created(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "现有内容"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let abs_path = PathBuf::from(path!("/dir/file"));
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "buffer_created 之前 file_read_time 应为 None"
+        );
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+        });
+
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_some()),
+            "buffer_created 之后应记录 file_read_time"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_read_time_removed_on_delete(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello world"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let abs_path = PathBuf::from(path!("/dir/file"));
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+        });
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_some()),
+            "buffer_read 之后 file_read_time 应存在"
+        );
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.will_delete_buffer(buffer.clone(), cx));
+        });
+        assert!(
+            action_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "will_delete_buffer 之后应移除 file_read_time"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_read_time_not_forwarded_to_linked_action_log(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": "hello world"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let parent_log = cx.new(|_| ActionLog::new(project.clone()));
+        let child_log =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent_log.clone()));
+
+        let file_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .unwrap();
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(file_path, cx))
+            .await
+            .unwrap();
+
+        let abs_path = PathBuf::from(path!("/dir/file"));
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+        });
+        assert!(
+            child_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_some()),
+            "子日志应在 buffer_read 时记录 file_read_time"
+        );
+        assert!(
+            parent_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "父日志不应从子日志的 buffer_read 获取 file_read_time"
+        );
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        assert!(
+            parent_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "父日志不应从子日志的 buffer_edited 获取 file_read_time"
+        );
+
+        cx.update(|cx| {
+            child_log.update(cx, |log, cx| log.buffer_created(buffer.clone(), cx));
+        });
+        assert!(
+            parent_log.read_with(cx, |log, _| log.file_read_time(&abs_path).is_none()),
+            "父日志不应从子日志的 buffer_created 获取 file_read_time"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_disk_tracking_edit_reject_undo_and_checkpoint_restore(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"a.txt": "line1\nline2\n"}))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let a_path = PathBuf::from(path!("/dir/a.txt"));
+        let b_path = PathBuf::from(path!("/dir/b.txt"));
+        let a_project_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/a.txt", cx))
+            .unwrap();
+        let b_project_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/b.txt", cx))
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, _| log.begin_checkpoint("turn-1".into()));
+        });
+
+        // Edit a.txt on disk and create b.txt on disk without opening any Buffer
+        fs.atomic_write(a_path.clone(), "line1\nLINE2\nline3\n".into())
+            .await
+            .unwrap();
+        fs.atomic_write(b_path.clone(), "new file\n".into())
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| {
+                log.record_file_edited(
+                    a_path.clone(),
+                    Some(a_project_path.clone()),
+                    Some("line1\nline2\n"),
+                    "line1\nLINE2\nline3\n",
+                    None,
+                    cx,
+                );
+                log.record_file_created(
+                    b_path.clone(),
+                    Some(b_project_path.clone()),
+                    ExistingFileSnapshot::NotExisted,
+                    "new file\n",
+                    None,
+                    cx,
+                );
+            });
+        });
+
+        assert_eq!(action_log.read_with(cx, |log, cx| log.changed_files(cx).len()), 2);
+        assert!(project.read_with(cx, |project, cx| {
+            project.get_open_buffer(&a_project_path, cx).is_none()
+        }));
+
+        // Reject single file a.txt -> restores disk content and supports undo_last_reject
+        action_log
+            .update(cx, |log, cx| log.reject_file(&a_path, cx))
+            .await
+            .unwrap();
+        assert_eq!(fs.load(&a_path).await.unwrap(), "line1\nline2\n");
+        assert_eq!(action_log.read_with(cx, |log, cx| log.changed_files(cx).len()), 1);
+
+        // Undo last reject restores the edited content of a.txt
+        action_log
+            .update(cx, |log, cx| log.undo_last_reject(cx))
+            .await;
+        assert_eq!(fs.load(&a_path).await.unwrap(), "line1\nLINE2\nline3\n");
+        assert_eq!(action_log.read_with(cx, |log, cx| log.changed_files(cx).len()), 2);
+
+        // Keep b.txt removes it from changed_files without touching disk
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| log.keep_file(&b_path, cx));
+        });
+        assert!(fs.is_file(&b_path).await);
+        assert_eq!(action_log.read_with(cx, |log, cx| log.changed_files(cx).len()), 1);
+
+        // Restore checkpoint "turn-1" restores a.txt and deletes b.txt directly on disk
+        action_log
+            .update(cx, |log, cx| log.restore_checkpoint(&"turn-1".into(), cx))
+            .await
+            .unwrap();
+        assert_eq!(fs.load(&a_path).await.unwrap(), "line1\nline2\n");
+        assert!(!fs.is_file(&b_path).await);
+        assert!(!action_log.read_with(cx, |log, cx| log.has_changed_files(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_snapshot_store_budget_eviction_and_on_demand_review_session(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "f1.txt": "0123456789\n",
+                "f2.txt": "abcdefghij\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        // Budget of 20 bytes: enough for 1 blob (~11 bytes), forcing eviction of unreferenced older checkpoint blobs
+        let action_log = cx.new(|_| ActionLog::new(project.clone()).with_blob_budget_bytes(20));
+
+        let f1_path = PathBuf::from(path!("/dir/f1.txt"));
+        let f2_path = PathBuf::from(path!("/dir/f2.txt"));
+        let f1_project = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/f1.txt", cx))
+            .unwrap();
+        let f2_project = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/f2.txt", cx))
+            .unwrap();
+
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| {
+                log.begin_checkpoint("cp-1".into());
+                log.record_file_edited(
+                    f1_path.clone(),
+                    Some(f1_project.clone()),
+                    Some("0123456789\n"),
+                    "changed-1\n",
+                    None,
+                    cx,
+                );
+                log.keep_file(&f1_path, cx);
+                log.begin_checkpoint("cp-2".into());
+                log.record_file_edited(
+                    f2_path.clone(),
+                    Some(f2_project.clone()),
+                    Some("abcdefghij\n"),
+                    "changed-2\n",
+                    None,
+                    cx,
+                );
+            });
+        });
+        fs.atomic_write(f2_path.clone(), "changed-2\n".into())
+            .await
+            .unwrap();
+
+        // Total blob store bytes stayed within budget after evicting the older unreferenced cp-1 blob
+        let blob_count = action_log.read_with(cx, |log, _| log.checkpoint_blobs().len());
+        assert_eq!(blob_count, 1);
+
+        // Restoring from cp-1 must still succeed and restore f2.txt even though cp-1's blob was evicted.
+        assert_eq!(
+            action_log.read_with(cx, |log, _| log.checkpoint_paths_since(&"cp-1".into())),
+            vec![f2_path.clone()]
+        );
+
+        // Before acquiring a review session, zero review buffers exist
+        assert_eq!(action_log.read_with(cx, |log, _| log.review_buffer_count()), 0);
+
+        // Acquire review session -> prepare_review_buffers materializes f2.txt's Buffer + BufferDiff
+        let guard = cx.update(|cx| action_log.update(cx, |log, cx| log.acquire_review_session(cx)));
+        action_log
+            .update(cx, |log, cx| log.prepare_review_buffers(cx))
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(action_log.read_with(cx, |log, _| log.review_buffer_count()), 1);
+
+        // Dropping the review session guard releases temporary review buffers immediately
+        drop(guard);
+        cx.run_until_parked();
+        assert_eq!(action_log.read_with(cx, |log, _| log.review_buffer_count()), 0);
+        // Tracked disk file remains tracked until user explicitly keeps/rejects it
+        assert!(action_log.read_with(cx, |log, cx| log.has_changed_files(cx)));
+
+        // Restoring cp-1 succeeds despite cp-1's own blob having been evicted, restoring f2.txt
+        action_log
+            .update(cx, |log, cx| log.restore_checkpoint(&"cp-1".into(), cx))
+            .await
+            .unwrap();
+        assert_eq!(fs.load(&f2_path).await.unwrap(), "abcdefghij\n");
+    }
+
+    #[gpui::test]
+    async fn test_ensure_review_buffer_reloads_stale_open_buffer_and_deduplicates(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({ "a.txt": "line1\nline2\n" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+
+        let a_path = PathBuf::from(path!("/dir/a.txt"));
+        let a_project_path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/a.txt", cx))
+            .unwrap();
+
+        // User already has a.txt open in a singleton editor before agent writes to disk
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(a_project_path.clone(), cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(buffer.read_with(cx, |buf, _| buf.text()), "line1\nline2\n");
+
+        // Agent modifies disk directly and records it in ActionLog
+        fs.atomic_write(a_path.clone(), "line1\nEDITED\n".into())
+            .await
+            .unwrap();
+        let new_mtime = fs.metadata(&a_path).await.unwrap().unwrap().mtime;
+        cx.update(|cx| {
+            action_log.update(cx, |log, cx| {
+                log.record_file_edited(
+                    a_path.clone(),
+                    Some(a_project_path.clone()),
+                    Some("line1\nline2\n"),
+                    "line1\nEDITED\n",
+                    Some(new_mtime),
+                    cx,
+                );
+            });
+        });
+
+        // Two immediate calls back-to-back: first starts preparing, second deduplicates to None
+        let (first_task, second_task) = cx.update(|cx| {
+            action_log.update(cx, |log, cx| {
+                (
+                    log.ensure_review_buffer_for_open_buffer(buffer.clone(), cx),
+                    log.ensure_review_buffer_for_open_buffer(buffer.clone(), cx),
+                )
+            })
+        });
+        assert!(first_task.is_some());
+        assert!(second_task.is_none());
+
+        let diff = first_task.unwrap().await.unwrap();
+        cx.run_until_parked();
+
+        // Open buffer must have been reloaded from disk and diff must show the edit hunk
+        assert_eq!(buffer.read_with(cx, |buf, _| buf.text()), "line1\nEDITED\n");
+        let hunks = unreviewed_hunks(&action_log, cx);
+        assert_eq!(hunks.len(), 1);
+        assert!(!hunks[0].1.is_empty());
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.base_text(cx).text()),
+            "line1\nline2\n"
+        );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct HunkStatus {
+        range: Range<Point>,
+        diff_status: DiffHunkStatusKind,
+        old_text: String,
+    }
+
+    fn unreviewed_hunks(
+        action_log: &Entity<ActionLog>,
+        cx: &TestAppContext,
+    ) -> Vec<(Entity<Buffer>, Vec<HunkStatus>)> {
+        cx.read(|cx| {
+            action_log
+                .read(cx)
+                .changed_buffers(cx)
+                .map(|(buffer, diff)| {
+                    let snapshot = buffer.read(cx).snapshot();
+                    (
+                        buffer,
+                        diff.read(cx)
+                            .snapshot(cx)
+                            .hunks(&snapshot)
+                            .map(|hunk| HunkStatus {
+                                diff_status: hunk.status().kind,
+                                range: hunk.range,
+                                old_text: diff
+                                    .read(cx)
+                                    .base_text(cx)
+                                    .text_for_range(hunk.diff_base_byte_range)
+                                    .collect(),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+    }
+}
