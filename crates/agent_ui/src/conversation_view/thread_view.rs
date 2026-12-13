@@ -3036,6 +3036,13 @@ impl ThreadView {
         this.sync_generating_indicator(cx);
         this.sync_editor_mode(cx);
         this.sync_existing_elicitation_states(window, cx);
+        this.list_state.set_item_measurement_readiness({
+            let view = cx.weak_entity();
+            move |index, cx| {
+                view.upgrade()
+                    .is_none_or(|view| view.read(cx).entry_measurement_ready(index, cx))
+            }
+        });
         let thread_view = cx.entity().downgrade();
 
         this.list_state
@@ -12607,6 +12614,25 @@ impl ThreadView {
                     .group_at(pos)
                     .is_none_or(|group| self.is_step_group_open(turn, group, cx))
         })
+    }
+
+    fn entry_measurement_ready(&self, index: usize, cx: &App) -> bool {
+        let Some(entry) = self.thread.read(cx).entries().get(index) else {
+            return true;
+        };
+        if !entry.has_pending_markdown_render(cx) {
+            return true;
+        }
+        // A folded tool's label and output cannot change the height of the group summary.
+        matches!(entry, AgentThreadEntry::ToolCall(_))
+            && self
+                .turn_layouts
+                .range(..=index)
+                .next_back()
+                .is_some_and(|(_, turn)| {
+                    turn.group_at((index, 0))
+                        .is_some_and(|group| !self.is_step_group_open(turn, group, cx))
+                })
     }
 
     fn is_step_group_open(&self, turn: &TurnLayout, group: &StepGroup, cx: &App) -> bool {

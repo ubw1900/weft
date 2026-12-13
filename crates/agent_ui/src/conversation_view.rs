@@ -1901,18 +1901,6 @@ impl ConversationView {
             EntryListState::new(ListState::new(0, gpui::ListAlignment::Top, px(800.0)));
         list_state.set_follow_mode(gpui::FollowMode::Tail);
         list_state.set_smooth_follow_tail(true);
-        list_state.set_item_measurement_readiness({
-            let thread = thread.downgrade();
-            move |index, cx| {
-                thread.upgrade().is_none_or(|thread| {
-                    thread
-                        .read(cx)
-                        .entries()
-                        .get(index)
-                        .is_none_or(|entry| !entry.has_pending_markdown_render(cx))
-                })
-            }
-        });
 
         entry_view_state.update(cx, |view_state, cx| {
             view_state.sync_entries_initial(&thread, window, cx);

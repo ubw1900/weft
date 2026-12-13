@@ -1196,7 +1196,7 @@ impl ListState {
         }
     }
 
-    /// While following the tail, glide to the end over a few frames when the content grows
+    /// While following the tail, glide to the end over a few frames when the content changes height
     /// instead of jumping there in one. Explicit scrolls, including [`Self::scroll_to_end`],
     /// still jump.
     pub fn set_smooth_follow_tail(&self, smooth: bool) {
@@ -1448,7 +1448,7 @@ impl StateInner {
         self.tail_glide_from = None;
     }
 
-    /// Where a list following its tail shows next while gliding to the end of content that grew,
+    /// Where a list following its tail shows next while gliding to the end of its content,
     /// or `None` to jump to the end.
     fn tail_glide_step(
         &self,
@@ -1480,18 +1480,20 @@ impl StateInner {
             .frame_time()
             .saturating_duration_since(last_frame)
             .as_secs_f32();
-        // Rows appended since the last frame are only measured by this layout, so the frame that
-        // first shows them starts where the last one ended. A repeated layout of the same frame
-        // doesn't advance. Content that shrank is pulled back as the layout fills the viewport.
-        if remaining <= px(0.) || dt == 0. {
+        // This layout measures changes since the last frame. A repeated layout of the same
+        // frame doesn't advance the glide.
+        if remaining == px(0.) || dt == 0. {
             return Some(anchor);
         }
         let min_step = px(1. / window.scale_factor());
-        let step = (remaining * (1. - (-dt / TIME_CONSTANT).exp())).max(min_step);
-        if remaining - step < TAIL_GLIDE_SNAP {
-            return None;
-        }
-        let target = self.snap_scroll_offset(position + step);
+        let distance = remaining.abs();
+        let step = (distance * (1. - (-dt / TIME_CONSTANT).exp())).max(min_step);
+        // Finish at the measured end, not past newly appended rows that have no height yet.
+        let target = if distance - step < TAIL_GLIDE_SNAP {
+            end
+        } else {
+            self.snap_scroll_offset(position + step * remaining.signum())
+        };
         let (start, ..) = self
             .items
             .find::<ListItemSummary, _>((), &Height(target), Bias::Right);
@@ -1866,11 +1868,14 @@ impl StateInner {
         // Prepare to start walking upward from the item at the scroll top.
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
 
-        // If the rendered items do not fill the visible region, then adjust
-        // the scroll top upward.
+        // Filling immediately on a transient shrink would jump backward mid-glide. Only
+        // override the glide if no content would remain visible after a large collapse.
+        let visible_height = rendered_height - scroll_top.offset_in_item;
+        let gliding = preserve_anchor && self.follow_state.is_following();
         if !provisional
             && !holds_position
-            && rendered_height - scroll_top.offset_in_item < available_height
+            && (!gliding || visible_height <= padding.top + padding.bottom)
+            && visible_height < available_height
         {
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
@@ -2052,7 +2057,8 @@ impl StateInner {
                 self.tail_glide_from =
                     Some((window.frame_time(), available_width, available_height));
             }
-            if !reached_end || end - self.scroll_top(&scroll_top) >= TAIL_GLIDE_SNAP {
+            let position = self.scroll_top(&scroll_top).max(px(0.));
+            if !reached_end || (end - position).abs() >= TAIL_GLIDE_SNAP {
                 let boundary = self.boundary.clone();
                 let view = window.current_view();
                 window.on_next_frame(move |_, cx| request_list_redraw(boundary, view, cx));
