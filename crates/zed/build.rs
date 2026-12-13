@@ -88,11 +88,12 @@ fn main() {
         if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
             let out_dir = std::env::var("OUT_DIR").unwrap();
             let out_dir: &std::path::Path = out_dir.as_ref();
-            let target_dir = std::path::Path::new(&out_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .expect("Failed to find target directory");
+            // Cargo may put the package name and hash in separate directories under build/.
+            let target_dir = out_dir
+                .ancestors()
+                .find(|directory| directory.ends_with("build"))
+                .and_then(std::path::Path::parent)
+                .expect("Failed to locate the Cargo profile directory above build/");
 
             let conpty_dll_target = target_dir.join("conpty.dll");
             let open_console_target = target_dir.join("OpenConsole.exe");

@@ -30,6 +30,7 @@ wayland = [
     "filedescriptor",
     "xkbcommon/wayland",
     "open",
+    "gpui/font-kit",
     "gpui/wayland",
     "uuid/v5",
 ]
@@ -44,6 +45,7 @@ x11 = [
     "xim",
     "filedescriptor",
     "open",
+    "gpui/font-kit",
     "scap?/x11",
 ]
 screen-capture = [

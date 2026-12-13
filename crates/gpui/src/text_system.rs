@@ -652,8 +652,7 @@ impl TextSystem {
 #[cfg(any(
     target_os = "windows",
     target_os = "macos",
-    target_os = "linux",
-    target_os = "freebsd"
+    all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd"))
 ))]
 fn system_monospace_font_family() -> Option<String> {
     use font_kit::{family_name::FamilyName, properties::Properties, source::SystemSource};
@@ -669,15 +668,14 @@ fn system_monospace_font_family() -> Option<String> {
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
-    target_os = "linux",
-    target_os = "freebsd"
+    all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd"))
 )))]
 fn system_monospace_font_family() -> Option<String> {
     None
 }
 
 /// Returns the system's default sans-serif font family.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(all(feature = "font-kit", any(target_os = "linux", target_os = "freebsd")))]
 pub fn system_ui_font_family() -> Option<String> {
     use font_kit::{family_name::FamilyName, properties::Properties, source::SystemSource};
 

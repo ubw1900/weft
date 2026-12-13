@@ -36,7 +36,7 @@ inspector = ["gpui_macros/inspector"]
 # Tracks every entity handle so tests can assert nothing leaked. Also enabled
 # by setting `GPUI_LEAK_DETECTION` when building; see `build.rs`.
 leak-detection = []
-font-kit = []
+font-kit = ["dep:font-kit"]
 wayland = []
 x11 = [
     "scap?/x11",
@@ -136,8 +136,11 @@ async-channel = { workspace = true, features = ["std"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 pollster.workspace = true
 
-[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd"))'.dependencies]
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 font-kit = { workspace = true, features = ["source"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+font-kit = { workspace = true, optional = true, features = ["source"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "ios"))'.dependencies]
 async-tungstenite = { workspace = true, optional = true }
