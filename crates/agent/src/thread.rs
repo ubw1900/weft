@@ -847,11 +847,14 @@ impl AgentMessage {
                         } else {
                             "Tool result"
                         };
-                        let mut output = result.text_contents();
-                        if let Some((end, _)) =
-                            output.char_indices().nth(RECENT_TOOL_OUTPUT_CHARS)
-                        {
-                            output.truncate(end);
+                        let mut characters = result
+                            .content
+                            .iter()
+                            .filter_map(LanguageModelToolResultContent::to_str)
+                            .flat_map(str::chars);
+                        let mut output: String =
+                            characters.by_ref().take(RECENT_TOOL_OUTPUT_CHARS).collect();
+                        if characters.next().is_some() {
                             output.push_str("\n[truncated]");
                         }
                         if result.images().next().is_some() {
@@ -992,13 +995,20 @@ impl AgentMessage {
         } else {
             self.tool_results.values().collect()
         };
-        for tool_result in tool_results {
-            let mut tool_result = tool_result.clone();
-            // Surprisingly, the API fails if we return an empty string here.
-            // It thinks we are sending a tool use without a tool result.
-            if tool_result.is_content_empty() {
-                tool_result.content = vec!["<Tool returned an empty string>".into()];
-            }
+        for result in tool_results {
+            // The raw JSON is for replay and debugging, not the model. Cloning it here
+            // would copy every preceding tool payload on each step of the turn.
+            let tool_result = LanguageModelToolResult {
+                tool_use_id: result.tool_use_id.clone(),
+                tool_name: result.tool_name.clone(),
+                is_error: result.is_error,
+                content: if result.is_content_empty() {
+                    vec!["<Tool returned an empty string>".into()]
+                } else {
+                    result.content.clone()
+                },
+                output: None,
+            };
             user_message
                 .content
                 .push(language_model::MessageContent::ToolResult(tool_result));
@@ -2972,10 +2982,7 @@ impl Thread {
             .map(|(ix, message)| match &**message {
                 // The reported request's response: its output is counted, its tool results are not.
                 Message::Agent(response) if ix == 0 => estimated_tokens(
-                    response
-                        .tool_results
-                        .values()
-                        .map(|result| result.text_contents().len()),
+                    response.tool_results.values().map(tool_result_text_len),
                 ),
                 message => estimated_message_tokens(message),
             })
@@ -2990,17 +2997,24 @@ impl Thread {
     /// Estimated size of a request sent now, including the system prompt and tools.
     fn estimated_request_tokens(&self, cx: &App) -> u64 {
         let tools = self.enabled_tools(cx);
+        let messages =
+            self.build_request_messages(tools.keys().cloned().collect(), self.model(), cx);
         let mut texts = Vec::new();
-        for message in
-            self.build_request_messages(tools.keys().cloned().collect(), self.model(), cx)
-        {
-            for content in message.content {
+        for message in &messages {
+            for content in &message.content {
                 match content {
                     MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
-                        texts.push(text)
+                        texts.push(text.as_str())
                     }
-                    MessageContent::ToolUse(tool_use) => texts.push(tool_use.raw_input.to_string()),
-                    MessageContent::ToolResult(result) => texts.push(result.text_contents()),
+                    MessageContent::ToolUse(tool_use) => texts.push(tool_use.raw_input.as_str()),
+                    MessageContent::ToolResult(result) => {
+                        texts.extend(
+                            result
+                                .content
+                                .iter()
+                                .filter_map(LanguageModelToolResultContent::to_str),
+                        );
+                    }
                     MessageContent::RedactedThinking(_)
                     | MessageContent::Image(_)
                     | MessageContent::Compaction(_)
@@ -3008,12 +3022,19 @@ impl Thread {
                 }
             }
         }
-        for (name, tool) in &tools {
-            texts.push(name.to_string());
-            texts.push(tool.description().to_string());
-            texts.push(tool.input_schema().to_string());
-        }
-        acp_thread::context_breakdown::estimate_tokens(texts.iter().map(String::as_str))
+        let definitions = tools
+            .iter()
+            .flat_map(|(name, tool)| {
+                [
+                    name.to_string(),
+                    tool.description().to_string(),
+                    tool.input_schema().to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        acp_thread::context_breakdown::estimate_tokens(
+            texts.into_iter().chain(definitions.iter().map(String::as_str)),
+        )
     }
 
     /// First message a compaction of `messages[..end_ix]` keeps as text: the newest messages
@@ -5996,6 +6017,15 @@ fn estimated_tokens(byte_lengths: impl IntoIterator<Item = usize>) -> u64 {
     byte_lengths.into_iter().sum::<usize>() as u64 / 4
 }
 
+fn tool_result_text_len(result: &LanguageModelToolResult) -> usize {
+    result
+        .content
+        .iter()
+        .filter_map(LanguageModelToolResultContent::to_str)
+        .map(str::len)
+        .sum()
+}
+
 fn estimated_message_tokens(message: &Message) -> u64 {
     estimated_tokens(
         message
@@ -6005,7 +6035,7 @@ fn estimated_message_tokens(message: &Message) -> u64 {
             .map(|content| match content {
                 MessageContent::Text(text) | MessageContent::Thinking { text, .. } => text.len(),
                 MessageContent::ToolUse(tool_use) => tool_use.raw_input.len(),
-                MessageContent::ToolResult(result) => result.text_contents().len(),
+                MessageContent::ToolResult(result) => tool_result_text_len(result),
                 MessageContent::RedactedThinking(_)
                 | MessageContent::Image(_)
                 | MessageContent::Compaction(_)

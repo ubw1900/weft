@@ -223,24 +223,24 @@ impl DbThread {
     }
 
     pub fn from_json(json: &[u8]) -> Result<Self> {
-        let saved_thread_json = serde_json::from_slice::<serde_json::Value>(json)?;
-        match saved_thread_json.get("version") {
-            Some(serde_json::Value::String(version)) => match version.as_str() {
-                Self::VERSION => {
-                    let mut thread: Self = serde_json::from_value(saved_thread_json)?;
-                    for (owner, writes) in std::mem::take(&mut thread.codemode_store) {
-                        writes.record(owner, &mut thread.codemode_store);
-                    }
-                    Ok(thread)
-                }
-                _ => Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(
-                    json,
-                )?),
-            },
-            _ => {
-                Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(json)?)
-            }
+        // Skip messages and checkpoint blobs when probing the version instead of building
+        // a second in-memory representation of the entire conversation.
+        #[derive(Deserialize)]
+        struct Header {
+            #[serde(default)]
+            version: serde_json::Value,
         }
+        let header: Header = serde_json::from_slice(json)?;
+        if header.version.as_str() != Some(Self::VERSION) {
+            return Self::upgrade_from_agent_1(crate::legacy_thread::SerializedThread::from_json(
+                json,
+            )?);
+        }
+        let mut thread: Self = serde_json::from_slice(json)?;
+        for (owner, writes) in std::mem::take(&mut thread.codemode_store) {
+            writes.record(owner, &mut thread.codemode_store);
+        }
+        Ok(thread)
     }
 
     fn upgrade_from_agent_1(thread: crate::legacy_thread::SerializedThread) -> Result<Self> {
@@ -747,14 +747,11 @@ impl ThreadsDatabase {
     }
 
     fn deserialize_thread(data_type: DataType, data: Vec<u8>) -> Result<DbThread> {
-        let json_data = match data_type {
-            DataType::Zstd => {
-                let decompressed = zstd::decode_all(&data[..])?;
-                String::from_utf8(decompressed)?
-            }
-            DataType::Json => String::from_utf8(data)?,
+        let json = match data_type {
+            DataType::Zstd => zstd::decode_all(std::io::Cursor::new(data))?,
+            DataType::Json => data,
         };
-        DbThread::from_json(json_data.as_bytes())
+        DbThread::from_json(&json)
     }
 
     pub fn delete_thread(&self, id: acp_v2::SessionId) -> Task<Result<()>> {

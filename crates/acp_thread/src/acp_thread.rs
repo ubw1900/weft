@@ -2525,6 +2525,13 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Self {
+        // Plain tool text is already recoverable verbatim from the Markdown source.
+        if let acp_v2::ContentBlock::Text(text) = &block
+            && text.annotations.is_none()
+            && text.meta.is_none()
+        {
+            return Self::new_output(block, language_registry, cx);
+        }
         let render = Self::render_from_source(&block, language_registry, cx);
         Self {
             render,
@@ -2538,15 +2545,13 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
+        if let acp_v2::ContentBlock::Text(text) = &block
+            && self.update_text_in_place(&block, cx)
+        {
+            self.source = (text.annotations.is_some() || text.meta.is_some()).then_some(block);
+            return;
+        }
         let reused = match (self.source.as_ref(), &block) {
-            (Some(acp_v2::ContentBlock::Text(old)), acp_v2::ContentBlock::Text(new))
-                if matches!(self.render, RenderBlock::Markdown { .. }) =>
-            {
-                if old.text != new.text {
-                    self.update_text_in_place(&block, cx);
-                }
-                true
-            }
             (Some(acp_v2::ContentBlock::Image(old)), acp_v2::ContentBlock::Image(new)) => {
                 old.data == new.data && old.mime_type == new.mime_type
             }
@@ -2582,10 +2587,11 @@ impl ContentBlock {
             (Some(previous), _) => previous == &block,
             _ => false,
         };
-        if !reused {
-            self.render = Self::render_from_source(&block, language_registry, cx);
+        if reused {
+            self.source = Some(block);
+        } else {
+            *self = Self::new_tool_content(block, language_registry, cx);
         }
-        self.source = Some(block);
     }
 
     fn render_from_source(
@@ -4464,10 +4470,10 @@ impl AcpThread {
         });
     }
 
-    pub fn release_mermaid_caches(&self, cx: &mut App) {
+    pub fn release_markdown_caches(&self, cx: &mut App) {
         self.for_each_markdown(|markdown| {
             markdown.update(cx, |markdown, cx| {
-                markdown.release_mermaid_cache(cx);
+                markdown.release_render_caches(cx);
             });
         });
     }

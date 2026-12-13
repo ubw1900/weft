@@ -155,6 +155,7 @@ impl Terminal {
                     this.update(cx, |this, cx| {
                         this.cache_output(exit_status.clone(), Instant::now(), cx);
                         this.terminal.update(cx, |terminal, _cx| {
+                            terminal.shrink_to_used();
                             terminal.release_pty_resources();
                         });
                     })
@@ -461,7 +462,8 @@ impl Terminal {
             {
                 start_ix += newline_ix + 1;
             }
-            content.drain(..start_ix);
+            // The snapshot outlives the process. A prefix drain keeps the full allocation.
+            content = content[start_ix..].to_owned();
         }
 
         (content, original_content_len)

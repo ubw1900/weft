@@ -722,12 +722,11 @@ fn index_matches(
     };
     let bytes = std::fs::read(&file.absolute_path)
         .map_err(|error| Error::io(&file.absolute_path, error))?;
-    let source = String::from_utf8_lossy(&bytes);
-    let source = if source.contains("\r\n") {
-        Cow::Owned(source.replace("\r\n", "\n"))
-    } else {
-        source
-    };
+    let mut source = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    if source.contains("\r\n") {
+        source = source.replace("\r\n", "\n");
+    }
     let source_lines = source.lines().collect::<Vec<_>>();
     let similarity = |text: &str| similarity(embedder, query_vector, text);
     let mut matches = Vec::new();

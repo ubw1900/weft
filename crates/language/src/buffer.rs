@@ -117,6 +117,7 @@ pub struct Buffer {
     was_dirty_before_starting_transaction: Option<bool>,
     reload_task: Option<Task<Result<()>>>,
     language: Option<Arc<Language>>,
+    highlight_by_chunk: bool,
     content_language_detection_enabled: bool,
     autoindent_requests: Vec<Arc<AutoindentRequest>>,
     wait_for_autoindent_txs: Vec<oneshot::Sender<Option<clock::Lamport>>>,
@@ -199,6 +200,7 @@ pub struct BufferSnapshot {
     diagnostics: TreeMap<LanguageServerId, DiagnosticSet>,
     remote_selections: TreeMap<ReplicaId, SelectionSet>,
     language: Option<Arc<Language>>,
+    highlight_by_chunk: bool,
     file: Option<Arc<dyn File>>,
     non_text_state_update_count: usize,
     pub capability: Capability,
@@ -1166,6 +1168,7 @@ impl Buffer {
             wait_for_autoindent_txs: Default::default(),
             pending_autoindent: Default::default(),
             language: None,
+            highlight_by_chunk: false,
             content_language_detection_enabled: false,
             remote_selections: Default::default(),
             diagnostics: Default::default(),
@@ -1238,6 +1241,7 @@ impl Buffer {
                 remote_selections: Default::default(),
                 tree_sitter_data: Arc::new(tree_sitter_data),
                 language,
+                highlight_by_chunk: false,
                 non_text_state_update_count: 0,
                 capability: Capability::ReadOnly,
                 modeline,
@@ -1271,6 +1275,7 @@ impl Buffer {
             remote_selections: self.remote_selections.clone(),
             diagnostics: self.diagnostics.clone(),
             language: self.language.clone(),
+            highlight_by_chunk: self.highlight_by_chunk,
             non_text_state_update_count: self.non_text_state_update_count,
             capability: self.capability,
             modeline: self.modeline.clone(),
@@ -1483,6 +1488,13 @@ impl Buffer {
 
     pub fn content_language_detection_enabled(&self) -> bool {
         self.content_language_detection_enabled
+    }
+
+    /// For immutable previews that display excerpts and don't need a full syntax tree.
+    /// Call before assigning the language.
+    pub fn with_chunked_highlighting(mut self) -> Self {
+        self.highlight_by_chunk = true;
+        self
     }
 
     /// Assign a language to the buffer.
@@ -1869,7 +1881,7 @@ impl Buffer {
         if self.text.version() != *self.tree_sitter_data.version() {
             Self::invalidate_tree_sitter_data(&mut self.tree_sitter_data, self.text.snapshot());
         }
-        if self.reparse.is_some() {
+        if self.highlight_by_chunk || self.reparse.is_some() {
             return;
         }
         let language = if let Some(language) = self.language.clone() {
@@ -3496,7 +3508,7 @@ impl Buffer {
         let mut snapshot = self.snapshot();
         let text = snapshot.text.clone();
         let mut syntax = snapshot.syntax.clone();
-        let language = self.language().cloned();
+        let language = self.language().filter(|_| !self.highlight_by_chunk).cloned();
         let registry = self.language_registry();
         let new_text = self.text.snapshot_with_edits(edits);
         cx.background_spawn(async move {
@@ -4139,7 +4151,8 @@ impl BufferSnapshot {
                 return None;
             }
         }
-        self.language.as_ref()?.grammar()?;
+        let language = self.language.as_ref()?;
+        language.grammar()?;
         if range.is_empty() {
             return Some(Vec::new());
         }
@@ -4154,19 +4167,34 @@ impl BufferSnapshot {
                 continue;
             }
             if chunk_range.len() > MAX_BYTES_TO_HIGHLIGHT_IN_A_CHUNK {
+                if self.highlight_by_chunk {
+                    continue;
+                }
                 return None;
             }
             let chunk_highlights = match self.tree_sitter_data.highlights_by_chunks.get(chunk.id) {
                 Some(chunk_highlights) => chunk_highlights,
                 None => {
-                    let chunk_highlights = self.compute_chunk_highlights(chunk_range);
+                    let chunk_highlights = if self.highlight_by_chunk {
+                        let text = self.as_rope().slice(chunk_range.clone());
+                        language.highlight_text_resolved(&text, 0..text.len())
+                    } else {
+                        self.compute_chunk_highlights(chunk_range.clone())
+                    };
                     self.tree_sitter_data
                         .highlights_by_chunks
                         .insert(chunk.id, chunk_highlights.clone());
                     chunk_highlights
                 }
             };
+            // Standalone snippets use local byte offsets, unlike whole-buffer captures.
+            let offset = if self.highlight_by_chunk {
+                chunk_range.start
+            } else {
+                0
+            };
             for (run_range, highlight_id) in chunk_highlights.runs.iter() {
+                let run_range = run_range.start + offset..run_range.end + offset;
                 if run_range.end <= range.start {
                     continue;
                 }
@@ -4180,7 +4208,7 @@ impl BufferSnapshot {
                     {
                         last_range.end = run_range.end;
                     }
-                    _ => runs.push((run_range.clone(), *highlight_id)),
+                    _ => runs.push((run_range, *highlight_id)),
                 }
             }
         }
@@ -5466,6 +5494,7 @@ impl Clone for BufferSnapshot {
             remote_selections: self.remote_selections.clone(),
             diagnostics: self.diagnostics.clone(),
             language: self.language.clone(),
+            highlight_by_chunk: self.highlight_by_chunk,
             tree_sitter_data: self.tree_sitter_data.clone(),
             non_text_state_update_count: self.non_text_state_update_count,
             capability: self.capability,

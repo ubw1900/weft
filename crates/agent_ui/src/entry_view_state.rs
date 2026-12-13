@@ -587,15 +587,18 @@ impl EntryViewState {
                     .iter()
                     .map(|(buffer, _)| buffer.entity_id())
                     .collect();
-                let combined_output_parts = materialize_content
-                    .then(|| combined_tool_output_parts(tool_call, cx))
-                    .flatten();
-                // Formatted only for cards that show it, and once per synced view update rather
-                // than for every streamed input update.
-                let raw_input_source = (materialize_content && tool_call_shows_raw_input(tool_call))
-                    .then(|| tool_call.raw_input.as_ref().and_then(acp_thread::raw_output_text))
-                    .flatten();
-                // Parsed even while collapsed, since the header shows the result count.
+                // Live updates also drive hidden terminal and diff lifecycles. Text previews
+                // only need to be built when shown; opening the card materializes them.
+                let show_details = materialize_content
+                    && (content_visible
+                        || matches!(tool_call_sync, ToolCallSync::Materialize)
+                        || thread.read(cx).pending_permission_requests().any(|request| {
+                            matches!(
+                                request.generic_request().and_then(|request| request.subject.as_ref()),
+                                Some(acp_v2::RequestPermissionSubject::ToolCall(subject))
+                                    if subject.tool_call.tool_call_id == id
+                            )
+                        }));
                 let (grep_output, grep_output_is_new) = if GrepOutput::is_grep(tool_call) {
                     match self.entries.get(index) {
                         Some(Entry::ToolCall(entry))
@@ -606,12 +609,20 @@ impl EntryViewState {
                         {
                             (entry.grep_output.clone(), false)
                         }
-                        _ => (GrepOutput::parse(tool_call).map(Arc::new), true),
+                        _ => (GrepOutput::parse(tool_call, show_details).map(Arc::new), true),
                     }
                 } else {
                     (None, false)
                 };
-                let grep_output_to_highlight = grep_output.clone().filter(|_| grep_output_is_new);
+                let grep_output_to_highlight = grep_output
+                    .clone()
+                    .filter(|_| show_details && grep_output_is_new);
+                let combined_output_parts = (show_details && grep_output.is_none())
+                    .then(|| combined_tool_output_parts(tool_call, cx))
+                    .flatten();
+                let raw_input_source = (show_details && tool_call_shows_raw_input(tool_call))
+                    .then(|| tool_call.raw_input.as_ref().and_then(acp_thread::raw_output_text))
+                    .flatten();
                 let is_tool_call_completed =
                     matches!(tool_call.status(), acp_thread::ToolCallStatus::Completed);
                 let language_registry = (combined_output_parts.is_some()

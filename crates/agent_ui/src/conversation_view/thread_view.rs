@@ -3284,9 +3284,13 @@ impl ThreadView {
                 .any(|id| !state.subscriptions.contains_key(id));
         state.layout = layout;
         state.presentation = presentation;
-        state
-            .subscriptions
-            .retain(|id, _| markdown_ids.contains(id));
+        state.subscriptions.retain(|id, _| {
+            let retained = markdown_ids.contains(id);
+            if !retained {
+                self.terminal_output_previews.get_mut().remove(id);
+            }
+            retained
+        });
         for markdown in markdowns {
             if let collections::hash_map::Entry::Vacant(entry) =
                 state.subscriptions.entry(markdown.entity_id())
@@ -3535,7 +3539,12 @@ impl ThreadView {
         self.entry_markdowns = std::mem::take(&mut self.entry_markdowns)
             .into_iter()
             .filter_map(|(index, state)| {
-                let index = reindex_after_removal(index, range)?;
+                let Some(index) = reindex_after_removal(index, range) else {
+                    for id in state.subscriptions.keys() {
+                        self.terminal_output_previews.get_mut().remove(id);
+                    }
+                    return None;
+                };
                 state.entry_index.set(index);
                 Some((index, state))
             })
@@ -11685,7 +11694,7 @@ impl ThreadView {
     }
 
     /// Releases materialized diff views, idle historical user-message editors,
-    /// Mermaid raster caches, and transient buffers when this thread is hidden or parked.
+    /// Markdown rendering caches, and transient buffers when this thread is hidden or parked.
     pub(crate) fn release_transient_caches(&mut self, cx: &mut Context<Self>) {
         let thread = self.thread.clone();
         let editing_message = self.editing_message;
@@ -11694,7 +11703,7 @@ impl ThreadView {
             state.release_idle_user_message_editors(editing_message);
         });
         self.thread.update(cx, |thread, cx| {
-            thread.release_mermaid_caches(cx);
+            thread.release_markdown_caches(cx);
             thread.clear_transient_buffers();
         });
     }

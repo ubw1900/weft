@@ -42,6 +42,7 @@ pub(crate) enum GrepBody {
 #[derive(Debug)]
 pub(crate) struct GrepResults {
     pub files: Vec<GrepFile>,
+    file_count: usize,
     /// Matching lines shown in content mode, or matching lines counted in count mode.
     pub total: usize,
     pub has_more: bool,
@@ -100,7 +101,7 @@ impl GrepOutput {
             .is_some_and(|name| name.as_ref() == GrepTool::NAME)
     }
 
-    pub fn parse(tool_call: &ToolCall) -> Option<Self> {
+    pub fn parse(tool_call: &ToolCall, include_details: bool) -> Option<Self> {
         let raw_input = tool_call.raw_input.clone()?;
         let params: GrepToolInput = serde_json::from_value(raw_input.clone()).ok()?;
         let raw_text = tool_call
@@ -113,7 +114,7 @@ impl GrepOutput {
             | ToolCallStatus::WaitingForConfirmation
             | ToolCallStatus::InProgress
             | ToolCallStatus::Paused => GrepBody::Running,
-            ToolCallStatus::Completed => parse_results(raw_text?, &params)?,
+            ToolCallStatus::Completed => parse_results(raw_text?, &params, include_details)?,
             ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled => {
                 GrepBody::Error(raw_text.unwrap_or("搜索未完成").to_string().into())
             }
@@ -123,7 +124,9 @@ impl GrepOutput {
         Some(Self {
             params,
             body,
-            raw_text: raw_text.map(|text| text.to_string().into()),
+            raw_text: raw_text
+                .filter(|_| include_details)
+                .map(|text| text.to_string().into()),
             status,
             raw_input,
             summary,
@@ -142,7 +145,9 @@ impl GrepOutput {
     }
 
     pub fn is_parsed_from(&self, tool_call: &ToolCall) -> bool {
-        self.status == tool_call.status()
+        // A collapsed summary has no saved output to compare, even if a later update clears it.
+        (self.raw_text.is_some() || matches!(self.body, GrepBody::Running))
+            && self.status == tool_call.status()
             && tool_call.raw_input.as_ref() == Some(&self.raw_input)
             && tool_call
                 .raw_output
@@ -187,20 +192,11 @@ fn summary(body: &GrepBody, mode: GrepOutputMode) -> Option<SharedString> {
             Some(
                 match mode {
                     GrepOutputMode::Content | GrepOutputMode::Count => {
-                        let file_count = if mode == GrepOutputMode::Content {
-                            results
-                                .files
-                                .iter()
-                                .map(|file| &file.path)
-                                .collect::<HashSet<_>>()
-                                .len()
-                        } else {
-                            results.files.len()
-                        };
+                        let file_count = results.file_count;
                         format!("{}{more} 处匹配 · {file_count} 个文件", results.total)
                     }
                     GrepOutputMode::FilesWithMatches => {
-                        format!("{}{more} 个文件", results.files.len())
+                        format!("{}{more} 个文件", results.file_count)
                     }
                 }
                 .into(),
@@ -230,7 +226,7 @@ fn notes(body: &GrepBody) -> Option<SharedString> {
 
 /// Parses the text `grep_tool::render_results` writes. Returns `None` when the text doesn't
 /// have that shape, so the card falls back to showing it as is.
-fn parse_results(text: &str, params: &GrepToolInput) -> Option<GrepBody> {
+fn parse_results(text: &str, params: &GrepToolInput, include_details: bool) -> Option<GrepBody> {
     if text == "No matches found" {
         return Some(GrepBody::Empty("未找到匹配项".into()));
     }
@@ -257,6 +253,7 @@ fn parse_results(text: &str, params: &GrepToolInput) -> Option<GrepBody> {
 
     let mut results = GrepResults {
         files: Vec::new(),
+        file_count: 0,
         total: 0,
         has_more: notice.contains("nextOffset="),
         lines_truncated: notice.contains("Long lines cropped"),
@@ -265,43 +262,61 @@ fn parse_results(text: &str, params: &GrepToolInput) -> Option<GrepBody> {
 
     match params.output_mode {
         GrepOutputMode::Content => {
-            let matcher = build_search_matcher(
-                std::slice::from_ref(&params.pattern),
-                &MatcherConfig {
-                    case_insensitive: params.ignore_case,
-                    fixed_string: params.literal,
-                    ..MatcherConfig::default()
-                },
-            )
-            .ok();
+            let mut paths = HashSet::new();
+            let matcher = if include_details {
+                build_search_matcher(
+                    std::slice::from_ref(&params.pattern),
+                    &MatcherConfig {
+                        case_insensitive: params.ignore_case,
+                        fixed_string: params.literal,
+                        ..MatcherConfig::default()
+                    },
+                )
+                .ok()
+            } else {
+                None
+            };
             for block in entries.split("\n\n") {
                 let mut block_lines = block.split('\n');
                 let path = block_lines.next()?;
+                paths.insert(path);
                 let mut lines = Vec::new();
+                let mut first_line = None;
                 for line in block_lines {
                     if line.starts_with(GREP_CHUNK_NOTE_PREFIX) {
                         continue;
                     }
                     let (number, text) = line.split_once(": ")?;
-                    lines.push((number.parse::<u32>().ok()?, text));
+                    let number = number.parse::<u32>().ok()?;
+                    first_line.get_or_insert(number);
+                    results.total += 1;
+                    if include_details {
+                        lines.push((number, text));
+                    }
                 }
-                let first_line = lines.first()?.0;
-                results.total += lines.len();
-                let mut file = GrepFile::new(path, Some(first_line), lines.len());
-                file.lines = Some(GrepLines::new(&lines, matcher.as_ref()));
-                results.files.push(file);
+                let first_line = first_line?;
+                if include_details {
+                    let mut file = GrepFile::new(path, Some(first_line), lines.len());
+                    file.lines = Some(GrepLines::new(&lines, matcher.as_ref()));
+                    results.files.push(file);
+                }
             }
+            results.file_count = paths.len();
         }
         mode @ (GrepOutputMode::FilesWithMatches | GrepOutputMode::Count) => {
             for line in entries.split('\n') {
                 let (path, number) = line.rsplit_once(':')?;
-                results.files.push(if mode == GrepOutputMode::Count {
+                results.file_count += 1;
+                let (first_line, count) = if mode == GrepOutputMode::Count {
                     let count = number.parse::<usize>().ok()?;
                     results.total += count;
-                    GrepFile::new(path, None, count)
+                    (None, count)
                 } else {
-                    GrepFile::new(path, Some(number.parse::<u32>().ok()?), 0)
-                });
+                    (Some(number.parse::<u32>().ok()?), 0)
+                };
+                if include_details {
+                    results.files.push(GrepFile::new(path, first_line, count));
+                }
             }
         }
     }

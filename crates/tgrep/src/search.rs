@@ -174,6 +174,12 @@ impl<'a> PreparedSearch<'a> {
             before_context: context_lines,
             after_context: context_lines,
             max_count: match request.output_mode {
+                // No file can contribute more than the skipped prefix and one page.
+                // One extra match distinguishes a full final page from a continuation.
+                SearchOutputMode::Content if !request.multiline => {
+                    let page_end = request.offset.saturating_add(request.limit).saturating_add(1);
+                    Some(request.max_count.map_or(page_end, |max| max.min(page_end)))
+                }
                 SearchOutputMode::Content => request.max_count,
                 SearchOutputMode::FilesWithMatches => Some(1),
                 SearchOutputMode::Count => None,

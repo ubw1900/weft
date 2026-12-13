@@ -551,6 +551,7 @@ pub struct Markdown {
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
     parsed_markdown: ParsedMarkdown,
+    parsed_source_generation: usize,
     render_revision: usize,
     render_parent: Option<(gpui::AnyWeakEntity, Option<gpui::ListState>)>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
@@ -596,8 +597,9 @@ struct StreamedEntrance {
 /// The blocks one element showing part of a [`Markdown`] laid out.
 struct RenderedSlice {
     end: usize,
-    /// The source the lines were laid out from, which tells whether they are still current.
-    source: SharedString,
+    /// The last slice can be open-ended. Keep its actual end, not a whole historical
+    /// version of the streaming document for each slice.
+    source_end: usize,
     lines: Rc<[Rc<LineText>]>,
     hitbox: Option<HitboxId>,
 }
@@ -808,6 +810,7 @@ impl Markdown {
             should_reparse: false,
             images_by_source_offset: Default::default(),
             parsed_markdown: ParsedMarkdown::default(),
+            parsed_source_generation: 0,
             render_revision: 0,
             render_parent: None,
             pending_parse: None,
@@ -894,9 +897,14 @@ impl Markdown {
         cx.notify();
     }
 
-    /// Releases cached Mermaid rasters and parsed SVGs without immediately re-rasterizing.
-    /// Diagrams are rasterized again on demand when rendered while visible.
-    pub fn release_mermaid_cache(&mut self, cx: &mut Context<Self>) {
+    /// Hidden elements can rebuild their lines, except those still needed to copy a selection.
+    pub fn release_render_caches(&mut self, cx: &mut Context<Self>) {
+        if !self.has_selection() {
+            self.rendered_slices.clear();
+        }
+        if self.appended.is_empty() {
+            self.appended = String::new();
+        }
         if self.expanded_mermaid.is_none() && self.parsed_markdown.mermaid_diagrams.is_empty() {
             return;
         }
@@ -1437,9 +1445,7 @@ impl Markdown {
             if slice.end <= covered {
                 continue;
             }
-            let is_current = slice.source.get(start..slice.end.min(slice.source.len()))
-                == source.get(start..slice.end.min(source.len()));
-            if start > covered || !is_current {
+            if start > covered || slice.source_end != slice.end.min(source.len()) {
                 break;
             }
             lines.extend(slice.lines.iter().cloned());
@@ -1465,7 +1471,7 @@ impl Markdown {
             range.start,
             RenderedSlice {
                 end: range.end,
-                source: self.parsed_markdown.source.clone(),
+                source_end: range.end.min(self.parsed_markdown.source.len()),
                 lines,
                 hitbox: None,
             },
@@ -1564,6 +1570,7 @@ impl Markdown {
                     self.options.parse_heading_slugs,
                     self.options.render_metadata_blocks,
                 );
+                self.parsed_source_generation = self.source_generation;
                 self.parsed_markdown = ParsedMarkdown {
                     source,
                     events: Arc::from(parsed.events),
@@ -1650,6 +1657,8 @@ impl Markdown {
             self.pending_parse.take();
             self.pending_heading_scroll = None;
             self.pending_autoscroll = None;
+            self.rendered_slices.clear();
+            self.parsed_source_generation = self.source_generation;
             self.parsed_markdown = ParsedMarkdown {
                 source: self.source.clone(),
                 ..Default::default()
@@ -1823,6 +1832,17 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
+                // Appends preserve every existing prefix. Only a replacement needs to
+                // compare slices, and the previous parsed source is still available here.
+                if this.parsed_source_generation != source_generation {
+                    let previous = &this.parsed_markdown.source;
+                    this.rendered_slices.retain(|&start, slice| {
+                        slice.source_end == slice.end.min(parsed.source.len())
+                            && previous.get(start..slice.source_end)
+                                == parsed.source.get(start..slice.source_end)
+                    });
+                    this.parsed_source_generation = source_generation;
+                }
                 this.parsed_markdown = parsed;
                 // The parse joined the text appended before it started, so later reads of the
                 // source needn't join that text again.
@@ -6247,17 +6267,10 @@ impl RenderedLine {
                 bounds.origin.x,
                 bounds.origin.y + (bounds.size.height - icon_size) / 2.,
             );
-            let mut element = if icon.path.starts_with("icons/") {
-                gpui::svg()
-                    .path(icon.path.clone())
-                    .size(icon_size)
-                    .text_color(icon.color)
-                    .into_any_element()
-            } else {
-                img(Arc::<Path>::from(Path::new(icon.path.as_str())))
-                    .size(icon_size)
-                    .into_any_element()
-            };
+            let mut element = Icon::from_path(icon.path.clone())
+                .size(IconSize::Custom(rems(icon_size / window.rem_size())))
+                .color(Color::Custom(icon.color))
+                .into_any_element();
             element.prepaint_as_root(
                 origin,
                 size(

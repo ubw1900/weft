@@ -189,6 +189,12 @@ pub struct Checkpoint {
     pub files: Vec<(PathBuf, Option<String>)>,
 }
 
+enum CheckpointCandidate {
+    Missing,
+    Original(Rope),
+    Unrecorded,
+}
+
 /// Tracks actions performed by tools in a thread
 pub struct ActionLog {
     /// Buffers that we want to notify the model about when they change.
@@ -225,7 +231,7 @@ pub struct ActionLog {
     /// Maximum total bytes allowed in `checkpoint_blobs`.
     blob_budget_bytes: usize,
     /// Pre-edit contents of files read via live buffer tracking during the current turn.
-    checkpoint_candidates: HashMap<PathBuf, Option<Rope>>,
+    checkpoint_candidates: HashMap<PathBuf, CheckpointCandidate>,
 }
 
 impl ActionLog {
@@ -1437,10 +1443,14 @@ impl ActionLog {
             return;
         }
         let buffer = buffer.read(cx);
-        let content = buffer
-            .file()
-            .is_some_and(|file| file.disk_state().exists())
-            .then(|| buffer.as_rope().clone());
+        let content = if !buffer.file().is_some_and(|file| file.disk_state().exists()) {
+            CheckpointCandidate::Missing
+        } else if buffer.as_rope().len() > MAX_SNAPSHOT_FILE_BYTES {
+            // Remember that the file existed, without pinning an unsavable snapshot.
+            CheckpointCandidate::Unrecorded
+        } else {
+            CheckpointCandidate::Original(buffer.as_rope().clone())
+        };
         self.checkpoint_candidates.insert(path, content);
     }
 
@@ -1452,14 +1462,14 @@ impl ActionLog {
             return;
         };
         let hash = match content {
-            Some(content) => {
-                let content = content.to_string();
-                match self.store_snapshot_content(&content) {
+            CheckpointCandidate::Missing => None,
+            CheckpointCandidate::Unrecorded => return,
+            CheckpointCandidate::Original(content) => {
+                match self.store_snapshot_content(&content.to_string()) {
                     SnapshotContent::Recorded(hash) => Some(hash),
                     SnapshotContent::Unrecorded => return,
                 }
             }
-            None => None,
         };
         if let Some(checkpoint) = self.checkpoints.last_mut() {
             Arc::make_mut(checkpoint).files.push((path, hash));

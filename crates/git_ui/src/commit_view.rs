@@ -181,6 +181,8 @@ impl Addon for CommitDiffAddon {
 }
 
 const FILE_NAMESPACE_SORT_PREFIX: u64 = 1;
+// A small change in a large file would otherwise keep two whole syntax trees per tab.
+const CHUNKED_HIGHLIGHT_THRESHOLD: usize = 128 * 1024;
 
 #[derive(Clone, Default)]
 pub struct CommitViewOptions {
@@ -228,19 +230,43 @@ impl CommitView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let commit_diff = repo
-            .update(cx, |repo, cx| {
-                repo.load_commit_diff(commit_sha.clone(), ignore_shallow_boundary, cx)
-            })
-            .ok();
-        let commit_details = repo
-            .update(cx, |repo, cx| repo.show_commit(commit_sha.clone(), cx))
-            .ok();
-
         window
             .spawn(cx, async move |cx| {
-                let commit_diff = commit_diff?;
-                let commit_details = commit_details?;
+                let repo = repo.upgrade()?;
+                if !ignore_shallow_boundary
+                    && options.stash.is_none()
+                    && options.reveal_file.is_none()
+                {
+                    let activated = workspace.update_in(cx, |workspace, window, cx| {
+                        let pane = workspace.active_pane();
+                        let index = pane.read(cx).items().position(|item| {
+                            item.downcast::<CommitView>().is_some_and(|view| {
+                                let view = view.read(cx);
+                                view.repository == repo
+                                    && view.commit.sha == commit_sha
+                                    && view.file_filter == options.file_filter
+                                    && view.stash.is_none()
+                                    && !view.is_shallow_boundary
+                            })
+                        });
+                        if let Some(index) = index {
+                            pane.update(cx, |pane, cx| {
+                                pane.activate_item(index, true, true, window, cx);
+                            });
+                        }
+                        index.is_some()
+                    }).log_err()?;
+                    if activated {
+                        return Some(());
+                    }
+                }
+
+                let (commit_diff, commit_details) = repo.read_with(cx, |repo, cx| {
+                    (
+                        repo.load_commit_diff(commit_sha.clone(), ignore_shallow_boundary, cx),
+                        repo.show_commit(commit_sha.clone(), cx),
+                    )
+                });
                 let (commit_diff, commit_details) = futures::join!(commit_diff, commit_details);
                 let mut commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
@@ -250,10 +276,16 @@ impl CommitView {
                     commit_diff.files.retain(|f| &f.path == filter_path);
                 }
 
-                let repo = repo.upgrade()?;
-
                 workspace
                     .update_in(cx, |workspace, window, cx| {
+                        let pane = workspace.active_pane();
+                        let existing = pane.read(cx).items().enumerate().find_map(|(index, item)| {
+                            let view = item.downcast::<CommitView>()?;
+                            let view = view.read(cx);
+                            (view.repository == repo && view.commit.sha == commit_sha)
+                                .then_some((index, item.item_id()))
+                        });
+
                         let project = workspace.project();
                         let workspace_entity = cx.entity();
                         let commit_view = cx.new(|cx| {
@@ -269,32 +301,12 @@ impl CommitView {
                             )
                         });
 
-                        let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                            let position = existing.map(|(index, item_id)| {
+                                pane.remove_item(item_id, false, false, window, cx);
+                                index
                             });
-                            if let Some(ix) = ix {
-                                let existing = pane
-                                    .items()
-                                    .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
-                                    .unwrap();
-
-                                pane.remove_item(existing.item_id(), false, false, window, cx);
-                                pane.add_item(
-                                    Box::new(commit_view),
-                                    true,
-                                    true,
-                                    Some(ix),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
-                            }
+                            pane.add_item(Box::new(commit_view), true, true, position, window, cx);
                         })
                     })
                     .log_err()
@@ -512,7 +524,9 @@ impl CommitView {
             display_name,
         }) as Arc<dyn language::File>;
 
-        let buffer = build_buffer(new_text, file, language_registry, cx).await?;
+        let highlight_by_chunk = new_text.len() >= CHUNKED_HIGHLIGHT_THRESHOLD;
+        let buffer =
+            build_blob_buffer(new_text, file, language_registry, highlight_by_chunk, cx).await?;
         let buffer_id = cx.update(|_window, cx| buffer.read(cx).remote_id())?;
 
         let status_code = match (is_created, is_deleted) {
@@ -1256,9 +1270,19 @@ impl language::File for GitBlob {
 }
 
 pub(crate) async fn build_buffer(
+    text: String,
+    blob: Arc<dyn File>,
+    language_registry: &Arc<language::LanguageRegistry>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Entity<Buffer>> {
+    build_blob_buffer(text, blob, language_registry, false, cx).await
+}
+
+async fn build_blob_buffer(
     mut text: String,
     blob: Arc<dyn File>,
     language_registry: &Arc<language::LanguageRegistry>,
+    highlight_by_chunk: bool,
     cx: &mut AsyncWindowContext,
 ) -> Result<Entity<Buffer>> {
     let line_ending = LineEnding::detect(&text);
@@ -1283,6 +1307,9 @@ pub(crate) async fn build_buffer(
             text,
         );
         let mut buffer = Buffer::build(buffer, Some(blob), Capability::ReadWrite, cx);
+        if highlight_by_chunk {
+            buffer = buffer.with_chunked_highlighting();
+        }
         buffer.set_language_registry(language_registry.clone());
         buffer.set_language_async(language, cx);
         buffer
@@ -1300,11 +1327,25 @@ async fn build_buffer_diff(
         LineEnding::normalize(old_text);
     }
 
-    let language = cx.update(|_, cx| buffer.read(cx).language().cloned())?;
     let buffer = cx.update(|_, cx| buffer.read(cx).snapshot())?;
-
-    let diff =
-        cx.new(|cx| BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx));
+    let diff = cx.new(|cx| {
+        let language = buffer.language().cloned();
+        if old_text
+            .as_ref()
+            .is_some_and(|text| text.len() >= CHUNKED_HIGHLIGHT_THRESHOLD)
+        {
+            let base = cx.new(|cx| {
+                let mut base = Buffer::local("", cx).with_chunked_highlighting();
+                base.set_capability(Capability::ReadOnly, cx);
+                base.set_language_registry(language_registry.clone());
+                base.set_language_async(language, cx);
+                base
+            });
+            BufferDiff::new_with_base_text_buffer(&buffer.text, base, cx)
+        } else {
+            BufferDiff::new(&buffer.text, language, Some(language_registry.clone()), cx)
+        }
+    });
 
     diff.update(cx, |diff, cx| {
         diff.set_base_text(

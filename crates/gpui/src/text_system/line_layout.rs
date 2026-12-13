@@ -513,20 +513,37 @@ struct LineLayoutCacheState {
     /// Shaped lines no frame has used for the last two frames, so text scrolled back into
     /// view isn't shaped again. Two generations bound it without tracking recency per line.
     evicted_lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
+    evicted_line_bytes: usize,
     older_evicted_lines: FxHashMap<Arc<CacheKey>, Arc<LineLayout>>,
 }
 
 /// Lines kept per generation of `evicted_lines`.
 const EVICTED_LINES_PER_GENERATION: usize = 4096;
+// Long lines can exhaust the glyph budget well before the line count limit.
+const EVICTED_BYTES_PER_GENERATION: usize = 16 * 1024 * 1024;
+
+fn evicted_line_bytes(key: &CacheKey, layout: &LineLayout) -> usize {
+    key.text.len()
+        + key.runs.len() * size_of::<FontRun>()
+        + layout.runs.capacity() * size_of::<ShapedRun>()
+        + layout
+            .runs
+            .iter()
+            .map(|run| run.glyphs.capacity() * size_of::<ShapedGlyph>())
+            .sum::<usize>()
+}
 
 impl LineLayoutCacheState {
     fn take_evicted_line(
         &mut self,
         key: &dyn AsCacheKeyRef,
     ) -> Option<(Arc<CacheKey>, Arc<LineLayout>)> {
-        self.evicted_lines
-            .remove_entry(key)
-            .or_else(|| self.older_evicted_lines.remove_entry(key))
+        if let Some((key, layout)) = self.evicted_lines.remove_entry(key) {
+            self.evicted_line_bytes -= evicted_line_bytes(&key, &layout);
+            Some((key, layout))
+        } else {
+            self.older_evicted_lines.remove_entry(key)
+        }
     }
 }
 
@@ -663,6 +680,7 @@ impl LineLayoutCache {
             previous_frame,
             current_frame,
             evicted_lines,
+            evicted_line_bytes: retained_bytes,
             older_evicted_lines,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
@@ -676,11 +694,19 @@ impl LineLayoutCache {
             if Arc::strong_count(&layout) > 1 {
                 previous_frame.lines.insert(key, layout);
             } else {
+                let bytes = evicted_line_bytes(&key, &layout);
+                if bytes > EVICTED_BYTES_PER_GENERATION {
+                    continue;
+                }
+                if evicted_lines.len() >= EVICTED_LINES_PER_GENERATION
+                    || *retained_bytes + bytes > EVICTED_BYTES_PER_GENERATION
+                {
+                    *older_evicted_lines = std::mem::take(evicted_lines);
+                    *retained_bytes = 0;
+                }
                 evicted_lines.insert(key, layout);
+                *retained_bytes += bytes;
             }
-        }
-        if evicted_lines.len() > EVICTED_LINES_PER_GENERATION {
-            *older_evicted_lines = std::mem::take(evicted_lines);
         }
         for used in &mut current_frame.used {
             used.lines.clear();
