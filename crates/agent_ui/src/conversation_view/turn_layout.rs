@@ -17,8 +17,8 @@ pub(super) struct StepGroup {
     pub files: usize,
     pub searches: usize,
     pub others: usize,
-    /// Whether a read in the group hasn't finished.
-    pub reading: bool,
+    pub first_tool: Option<usize>,
+    pub running: bool,
 }
 
 /// How one turn (the entries between two user prompts) splits into process steps and final answer.
@@ -119,46 +119,41 @@ impl TurnLayout {
 
         let mut groups = Vec::new();
         let mut run: Option<StepGroup> = None;
-        let mut run_has_tool = false;
         for &(pos, step) in process {
             let explores = matches!(step, Step::Thought | Step::Tool(Some(_)));
             if !explores {
                 if let Some(group) = run.take()
-                    && run_has_tool
+                    && group.first_tool.is_some()
                 {
                     groups.push(group);
                 }
                 continue;
             }
-            let group = run.get_or_insert_with(|| {
-                run_has_tool = false;
-                StepGroup {
-                    start: pos,
-                    end: pos,
-                    files: 0,
-                    searches: 0,
-                    others: 0,
-                    reading: false,
-                }
+            let group = run.get_or_insert_with(|| StepGroup {
+                start: pos,
+                end: pos,
+                files: 0,
+                searches: 0,
+                others: 0,
+                first_tool: None,
+                running: false,
             });
             group.end = pos;
             if let Step::Tool(Some(tool_call)) = step {
-                run_has_tool = true;
+                group.first_tool.get_or_insert(pos.0);
+                group.running |= matches!(
+                    tool_call.status(),
+                    ToolCallStatus::Pending | ToolCallStatus::InProgress
+                );
                 match tool_call.kind() {
-                    acp_v2::ToolKind::Read => {
-                        group.files += 1;
-                        group.reading |= matches!(
-                            tool_call.status(),
-                            ToolCallStatus::Pending | ToolCallStatus::InProgress
-                        );
-                    }
+                    acp_v2::ToolKind::Read => group.files += 1,
                     acp_v2::ToolKind::Search => group.searches += 1,
                     _ => group.others += 1,
                 }
             }
         }
         if let Some(group) = run
-            && run_has_tool
+            && group.first_tool.is_some()
         {
             groups.push(group);
         }

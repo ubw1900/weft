@@ -4,8 +4,10 @@ use gpui::{AnyElement, ClickEvent, CursorStyle, HighlightStyle, Window};
 use settings::Settings;
 use theme::SyntaxTheme;
 use theme_settings::ThemeSettings;
-use ui::{CommonAnimationExt, Disclosure, Divider, DividerColor, Tooltip, prelude::*};
+use ui::{Disclosure, Divider, DividerColor, Tooltip, prelude::*};
 use util::time::duration_alt_display;
+
+use crate::conversation_view::tool_status_icon;
 
 const ELAPSED_DISPLAY_THRESHOLD: Duration = Duration::from_secs(10);
 
@@ -312,33 +314,20 @@ impl RenderOnce for TerminalToolHeader {
                         .when(truncated_tooltip.is_some(), |s| s.mr_0()),
                 )
             })
-            .when(running, |header| {
+            .child(tool_status_icon(running, IconSize::Small, None))
+            .when_some(on_stop, |header, handler| {
                 header
                     .gap_1p5()
+                    .child(Divider::vertical().color(DividerColor::Border).ml_1())
                     .child(
-                        Icon::new(IconName::LoadCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Muted)
-                            .with_rotate_animation(2),
+                        IconButton::new(child_id("stop"), IconName::Stop)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Error)
+                            .tooltip(move |_window, cx| {
+                                Tooltip::with_meta("停止此命令", None, stop_description.clone(), cx)
+                            })
+                            .on_click(handler),
                     )
-                    .when_some(on_stop, |header, handler| {
-                        header
-                            .child(Divider::vertical().color(DividerColor::Border).ml_1())
-                            .child(
-                                IconButton::new(child_id("stop"), IconName::Stop)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Error)
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::with_meta(
-                                            "停止此命令",
-                                            None,
-                                            stop_description.clone(),
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(handler),
-                            )
-                    })
             })
             .when_some(truncated_tooltip, |header, tooltip| {
                 header.child(

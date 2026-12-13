@@ -286,6 +286,21 @@ impl EntryListState {
             .reduce(|bounds, row| bounds.union(&row))
     }
 
+    /// A pending remeasure clears item bounds but keeps the last height for scrolling.
+    pub fn part_is_visible(&self, entry: usize, part: usize) -> bool {
+        let rows = self.entries.borrow().rows(entry..entry + 1);
+        let row = rows.start + part;
+        let scroll = self.rows.logical_scroll_top();
+        if row >= rows.end || row < scroll.item_ix {
+            return false;
+        }
+        let top = self.rows.items_height(scroll.item_ix..row) - scroll.offset_in_item;
+        let height = self.rows.items_height(row..row + 1);
+        height > Pixels::ZERO
+            && top < self.rows.viewport_bounds().size.height
+            && top + height > Pixels::ZERO
+    }
+
     pub fn item_is_above_viewport(&self, ix: usize) -> Option<bool> {
         let rows = self.entries.borrow().rows(ix..ix + 1);
         self.rows

@@ -587,7 +587,18 @@ impl CollapseState {
         total_height: Pixels,
         now: Instant,
         reduce_motion: bool,
+        finish: Option<FinishFrame>,
     ) {
+        if let Some(frame) = finish
+            && self.animating
+            && !self.is_open
+            && !reduce_motion
+        {
+            self.progress = self.from * frame.progress;
+            self.edge = frame.edge * self.from;
+            self.animating = self.progress > 0.001;
+            return;
+        }
         let previous = *self;
         let duration = collapse_duration(total_height);
         let progress = if self.animating && !(self.is_open && snap_open) && !reduce_motion {
@@ -1285,8 +1296,6 @@ const MAX_COLLAPSE_DURATION: Duration = Duration::from_millis(360);
 /// Distance over which a folding row softly fades as the moving edge crosses it.
 const FOLD_EDGE_FADE_PX: f32 = 36.;
 
-/// CSS `cubic-bezier(0.22, 1, 0.36, 1)` (ease-out-quintic feel without the initial jump):
-/// starts gently, accelerates into a fluid sweep, and decelerates cleanly to rest.
 fn fold_easing(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     // Smooth cubic-bezier(0.25, 0.9, 0.3, 1.0) solved via bisection for monotonic x(u).
@@ -1318,6 +1327,39 @@ fn spring_to(config: gpui::SpringConfig, target: f32) -> gpui::SpringAnimation<f
     gpui::SpringAnimation::new(config)
         .to(target)
         .with_epsilon(0.002)
+}
+
+pub(crate) fn tool_status_icon(
+    running: bool,
+    size: IconSize,
+    settled: Option<Icon>,
+) -> impl IntoElement {
+    h_flex().relative().flex_none().justify_center().with_spring(
+        "tool-progress",
+        spring_to(HOVER_SPRING, if running { 1. } else { 0. }),
+        move |slot, progress| {
+            let progress = progress.clamp(0., 1.);
+            let has_icon = settled.is_some();
+            slot.when_some(settled, |slot, icon| {
+                slot.child(div().opacity(1. - progress).child(icon.size(size)))
+            })
+            .when(progress > 0., |slot| {
+                slot.when(!has_icon, |slot| slot.w(rems(size.rems().0 * progress)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(has_icon, |layer| layer.absolute().inset_0())
+                            .opacity(progress)
+                            .child(
+                                Icon::new(IconName::LoadCircle)
+                                    .size(size)
+                                    .color(Color::Muted)
+                                    .with_rotate_animation(2),
+                            ),
+                    )
+            })
+        },
+    )
 }
 
 /// A step label that crossfades from its "working" text to its settled text.
@@ -1545,6 +1587,47 @@ struct TurnFold {
     /// The open state the fold is explicitly animating toward (from clicking the work header or
     /// when a live turn finishes). Other state changes, such as thread restore, settle at once.
     target: Option<bool>,
+    finish: Option<TurnFinish>,
+}
+
+#[derive(Default)]
+struct TurnFinish {
+    first_draw: Option<u64>,
+    start: Option<(Instant, Pixels)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FinishFrame {
+    progress: f32,
+    edge: Pixels,
+}
+
+impl TurnFinish {
+    fn layout_frame(&mut self, window: &Window, height: Pixels) -> FinishFrame {
+        // The first layout separates the final answer from the process. Its cost and the old
+        // combined height must not count toward the motion of the remaining rows.
+        if self.start.is_none()
+            && *self.first_draw.get_or_insert(window.draw_count()) == window.draw_count()
+        {
+            return FinishFrame {
+                progress: 1.,
+                edge: height,
+            };
+        }
+        self.frame(window.frame_time(), height)
+    }
+
+    fn frame(&mut self, now: Instant, height: Pixels) -> FinishFrame {
+        let (start, height) = *self.start.get_or_insert((now, height));
+        let duration = collapse_duration(height).as_secs_f32() * 1.25;
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        let t = (elapsed / duration).min(1.);
+        let progress = 1. - t * t * (3. - 2. * t);
+        FinishFrame {
+            progress,
+            edge: height * progress,
+        }
+    }
 }
 
 struct FoldStep {
@@ -1554,6 +1637,17 @@ struct FoldStep {
     estimated_height: Pixels,
     /// The retained list row showing the step, and what it showed when built.
     shown: Option<(ListRowInvalidator, FoldShape)>,
+}
+
+impl FoldStep {
+    fn height(&self) -> Pixels {
+        let height = self.state.get().height;
+        if height > px(0.) {
+            height
+        } else {
+            self.estimated_height
+        }
+    }
 }
 
 impl Fold {
@@ -1572,11 +1666,7 @@ impl Fold {
             let row = step.state.get();
             // Rows that finished folding, such as ones scrolled out of view, take up no height.
             if row.is_open || row.animating {
-                let height = if row.height > px(0.) {
-                    row.height
-                } else {
-                    step.estimated_height
-                };
+                let height = step.height();
                 total_height += height;
                 edge = edge.max(row.edge);
                 if *row_pos < pos {
@@ -1606,6 +1696,7 @@ impl Fold {
             return FoldPlacement {
                 height_above: px(0.),
                 total_height: px(0.),
+                finish: None,
                 builds_content: false,
             };
         }
@@ -1619,6 +1710,7 @@ impl Fold {
         FoldPlacement {
             height_above,
             total_height,
+            finish: None,
             builds_content: (row.is_open || row.animating) && is_reached,
         }
     }
@@ -1648,12 +1740,15 @@ impl Fold {
         start: StepPos,
         window: &Window,
         reduce_motion: bool,
+        finish: Option<&mut TurnFinish>,
     ) -> Vec<(StepPos, ListRowInvalidator, FoldShape)> {
         let now = window.frame_time();
         let scale_factor = window.scale_factor();
         let viewport_height = window.viewport_size().height;
         // Steps advance in the fold's extent before the frame, as each does when it is built.
         let (_, total_height, _) = self.extent(start, start, viewport_height);
+        let finish = finish.map(|finish| finish.frame(now, total_height));
+        let mut height_above = px(0.);
         let mut moving = Vec::new();
         for (pos, step) in self.rows.range(start..=self.end) {
             let mut state = step.state.get();
@@ -1663,17 +1758,31 @@ impl Fold {
                     .as_ref()
                     .is_some_and(|(_, shown)| !shown.builds_content);
             if state.animating {
-                state.advance_frame(step.snap_open, total_height, now, reduce_motion);
+                state.advance_frame(step.snap_open, total_height, now, reduce_motion, finish);
                 step.state.set(state);
             } else if !waits_for_content {
                 continue;
             }
-            moving.push((*pos, state, step.snap_open));
+            moving.push((*pos, state, step.snap_open, height_above));
+            if finish.is_some() && state.animating {
+                height_above += step.height();
+            }
         }
         let mut advancing = false;
         let mut rebuilds = Vec::new();
-        for (pos, state, snap_open) in moving {
-            let placement = self.placement(start, pos, state, snap_open, viewport_height);
+        for (pos, state, snap_open, height_above) in moving {
+            // A closing turn already knows all visible rows. Accumulate their offsets once
+            // rather than rescanning the whole turn for each row on every frame.
+            let placement = if finish.is_some() {
+                FoldPlacement {
+                    height_above,
+                    total_height,
+                    finish,
+                    builds_content: state.animating,
+                }
+            } else {
+                self.placement(start, pos, state, snap_open, viewport_height)
+            };
             let shape = state.shape(placement, state.rounded_edge(scale_factor));
             advancing |= state.animating || (state.is_open && !shape.builds_content);
             if let Some((row, shown)) = self.rows.get_mut(&pos).and_then(|step| step.shown.as_mut())
@@ -1721,6 +1830,7 @@ struct CollapseFrame {
 struct FoldPlacement {
     height_above: Pixels,
     total_height: Pixels,
+    finish: Option<FinishFrame>,
     /// False for rows the moving edge won't reach yet, which keep their height but skip building.
     builds_content: bool,
 }
@@ -10251,7 +10361,7 @@ impl ThreadView {
                     Some(
                         div()
                             .when_some(focus_handle, |this, handle| this.track_focus(&handle))
-                            .child(self.render_plan_card(call, cx)),
+                            .child(self.render_plan_card(call, false, cx)),
                     )
                 }))
         };
@@ -10889,7 +10999,7 @@ impl ThreadView {
         {
             None
         } else {
-            self.entry_enter_progress(entry_ix, entry, window, cx)
+            self.entry_enter_progress(entry_ix, Some(entry), window, cx)
         };
         let primary = match enter {
             Some((enter_progress, natural_height)) => {
@@ -11808,6 +11918,7 @@ impl ThreadView {
         let placement = fold.unwrap_or(FoldPlacement {
             height_above: px(0.),
             total_height: snapshot.height,
+            finish: None,
             builds_content: is_open || snapshot.animating,
         });
         let content = placement.builds_content.then(content);
@@ -11834,6 +11945,7 @@ impl ThreadView {
             placement.total_height,
             window.frame_time(),
             cx.reduce_motion(),
+            placement.finish,
         );
         state.set(snapshot);
         let shape = snapshot.shape(placement, snapshot.rounded_edge(window.scale_factor()));
@@ -11852,7 +11964,7 @@ impl ThreadView {
             return (container.h(height).into_any_element(), frame);
         };
         let content = div().w_full().flex_none().child(content);
-        if is_open && progress >= 0.999 {
+        if (is_open && progress >= 0.999) || (placement.finish.is_some() && progress == 1.) {
             return (container.child(content).into_any_element(), frame);
         }
         let opacity = if fold.is_some() {
@@ -12015,7 +12127,7 @@ impl ThreadView {
         let Some(fold) = folds.get_mut(&group) else {
             return;
         };
-        let rebuilds = fold.advance(group, window, cx.reduce_motion());
+        let rebuilds = fold.advance(group, window, cx.reduce_motion(), None);
         let advancing = fold.advancing;
         drop(folds);
         for (_, row, _) in rebuilds {
@@ -12071,6 +12183,7 @@ impl ThreadView {
         let snap_open = self.thread_search_visible;
         let state = self.collapse_state(Self::turn_fold_key(row), is_open);
         if turn_fold.target != Some(is_open) {
+            turn_fold.finish = None;
             let mut snapshot = state.get();
             if snapshot.animating {
                 snapshot.animating = false;
@@ -12094,13 +12207,19 @@ impl ThreadView {
         step.state = state;
         step.snap_open = snap_open;
         step.estimated_height = estimated_height;
-        let placement = fold.placement(
+        let mut placement = fold.placement(
             (turn.range.start, 0),
             row,
             snapshot,
             snap_open,
             window.viewport_size().height,
         );
+        if snapshot.animating
+            && !is_open
+            && let Some(finish) = &mut turn_fold.finish
+        {
+            placement.finish = Some(finish.layout_frame(window, placement.total_height));
+        }
         TurnFoldRow {
             turn: turn.range.start,
             row,
@@ -12168,8 +12287,16 @@ impl ThreadView {
         let Some(turn_fold) = folds.get_mut(&turn) else {
             return;
         };
-        let rebuilds = turn_fold.fold.advance((turn, 0), window, cx.reduce_motion());
+        let rebuilds = turn_fold.fold.advance(
+            (turn, 0),
+            window,
+            cx.reduce_motion(),
+            turn_fold.finish.as_mut(),
+        );
         let advancing = turn_fold.fold.advancing;
+        if !advancing {
+            turn_fold.finish = None;
+        }
         drop(folds);
         let mut remeasured = false;
         for ((entry_ix, _), row, shown) in rebuilds {
@@ -12199,6 +12326,7 @@ impl ThreadView {
         header_entry: usize,
         entries: std::ops::Range<usize>,
         was_open: bool,
+        finish: Option<TurnFinish>,
     ) {
         let viewport = self.list_state.viewport_bounds();
         let height_limit = self
@@ -12210,6 +12338,7 @@ impl ThreadView {
             let mut folds = self.turn_folds.borrow_mut();
             let turn_fold = folds.entry(turn_start).or_default();
             turn_fold.target = Some(!was_open);
+            turn_fold.finish = None;
             turn_fold.fold.height_limit = height_limit;
             if was_open {
                 let mut total_visible_height = px(0.);
@@ -12218,26 +12347,25 @@ impl ThreadView {
                     if !entries.contains(&entry_ix) {
                         continue;
                     }
-                    let below = self.list_state.item_is_below_viewport(entry_ix) != Some(false);
-                    let above = self.list_state.item_is_above_viewport(entry_ix) == Some(true);
                     let mut snapshot = step.state.get();
-                    if below || above {
+                    if !self.list_state.part_is_visible(entry_ix, part_ix) {
                         snapshot.is_open = false;
                         snapshot.animating = false;
                         snapshot.progress = 0.;
                         snapshot.edge = px(0.);
                         step.state.set(snapshot);
                     } else if snapshot.is_open {
-                        let height = if snapshot.height > px(0.) {
-                            snapshot.height
-                        } else {
-                            step.estimated_height
-                        };
-                        total_visible_height += height;
+                        total_visible_height += step.height();
                         visible_rows.push((entry_ix, part_ix));
                     }
                 }
-                let start_edge = match height_limit {
+                if !visible_rows.is_empty() && finish.is_some() {
+                    // A partially visible row still occupies its full height in the list. Clamping
+                    // it to the viewport would discard the clipped part on the first moving frame.
+                    turn_fold.fold.height_limit = Some(total_visible_height);
+                    turn_fold.finish = finish;
+                }
+                let start_edge = match turn_fold.fold.height_limit {
                     Some(limit) => total_visible_height.min(limit),
                     None => total_visible_height,
                 };
@@ -12314,7 +12442,13 @@ impl ThreadView {
                 }
             }
         }
-        self.start_turn_fold(turn_start, header_entry, current.range.clone(), true);
+        self.start_turn_fold(
+            turn_start,
+            header_entry,
+            current.range,
+            true,
+            Some(TurnFinish::default()),
+        );
     }
 
     pub(crate) fn is_latest_turn_folding(&self, cx: &App) -> bool {
@@ -12361,7 +12495,7 @@ impl ThreadView {
     fn entry_enter_progress(
         &self,
         entry_ix: usize,
-        entry: &AgentThreadEntry,
+        entry: Option<&AgentThreadEntry>,
         window: &Window,
         cx: &App,
     ) -> Option<(f32, Rc<Cell<Pixels>>)> {
@@ -12380,7 +12514,7 @@ impl ThreadView {
             // A tool call's title parses in the background; entering before it shows would let
             // the title pop in after the entrance has played.
             EntryEnter::Pending | EntryEnter::Drawn(_)
-                if matches!(entry, AgentThreadEntry::ToolCall(tool_call)
+                if matches!(entry, Some(AgentThreadEntry::ToolCall(tool_call))
                     if tool_call.label.read(cx).has_pending_render()) =>
             {
                 return Some((0., natural_height));
@@ -12756,7 +12890,7 @@ impl ThreadView {
             .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
                 this.list_state.hold_scroll_position();
                 if let Some(header_entry) = header_entry {
-                    this.start_turn_fold(turn_start, header_entry, range.clone(), is_open);
+                    this.start_turn_fold(turn_start, header_entry, range.clone(), is_open, None);
                 }
                 this.entry_view_state.update(cx, |state, _cx| {
                     state.set_turn_open(turn_start, !is_open);
@@ -12804,33 +12938,27 @@ impl ThreadView {
         let end = group.end;
         let rows = start.0..end.0 + 1;
         let is_live_turn = turn.is_live;
-
-        h_flex()
+        // A folded group first appears with its first tool, even when it starts with a thought.
+        let entrance = group
+            .first_tool
+            .filter(|_| is_live_turn && !is_open)
+            .and_then(|index| self.entry_enter_progress(index, None, window, cx));
+        let height = window.line_height() - px(2.);
+        let header = h_flex()
             .id(id.clone())
             .on_hover(self.track_hover(hover_key, window, cx))
             .w_full()
             .min_w_0()
-            .h(window.line_height() - px(2.))
+            .h(height)
             .gap_1()
-            // The group folds its rows away, so a running read shows here too.
-            .child(if turn.is_live && group.reading {
-                ShimmerLabel {
-                    id: SharedString::from(format!("{id}-reading")).into(),
-                    text: "Reading".into(),
-                    font_size,
-                }
-                .into_any_element()
-            } else {
-                status_label(
-                    SharedString::from(format!("{id}-label")),
-                    "收集信息中".into(),
-                    "已收集信息".into(),
-                    is_live,
-                    font_size,
-                    cx,
-                )
-                .into_any_element()
-            })
+            .child(status_label(
+                SharedString::from(format!("{id}-label")),
+                "收集信息中".into(),
+                "已收集信息".into(),
+                is_live || (is_live_turn && group.running),
+                font_size,
+                cx,
+            ))
             .child(
                 div()
                     .min_w_0()
@@ -12841,6 +12969,11 @@ impl ThreadView {
                     .text_color(detail_color)
                     .child(detail),
             )
+            .child(tool_status_icon(
+                is_live_turn && group.running && !is_open,
+                IconSize::XSmall,
+                None,
+            ))
             .child(fade_in_when(
                 SharedString::from(format!("{id}-chevron")),
                 chevron_visible,
@@ -12874,8 +13007,22 @@ impl ThreadView {
                 }
                 let view = cx.entity_id();
                 cx.notify_presentation_only(view);
-            }))
-            .into_any_element()
+            }));
+        if let Some((progress, _)) = entrance {
+            div()
+                .h(height * progress)
+                .overflow_hidden()
+                .child(
+                    header
+                        .flex_none()
+                        .relative()
+                        .top(ENTRANCE_RISE * (1. - progress))
+                        .opacity(progress),
+                )
+                .into_any_element()
+        } else {
+            header.into_any_element()
+        }
     }
 
     fn sync_plan_markdowns(&self, cx: &mut Context<Self>) {
@@ -13783,22 +13930,31 @@ impl ThreadView {
             .entry(entry_ix)
             .and_then(|entry| entry.terminal(terminal));
 
+        // Keep the first header's animation mounted when the streamed command gains a terminal.
+        let first_terminal = tool_call.terminals().next() == Some(terminal);
+        let header_id = if first_terminal {
+            format!("inner-tool-call-header-{entry_ix}")
+        } else {
+            terminal.entity_id().to_string()
+        };
+        let active = !command_finished && !needs_confirmation;
+        let running = active && !tool_failed && tool_call.status() != ToolCallStatus::Paused;
         let header =
-            TerminalToolHeader::new(terminal.entity_id().to_string(), header_group, is_expanded)
+            TerminalToolHeader::new(header_id, header_group, is_expanded)
                 .working_dir(working_dir)
                 .command_name(shell_command_name(&Self::terminal_command_text(
                     &tool_call.label,
                     cx,
                 )))
                 .elapsed(time_elapsed)
-                .running(!command_finished && !needs_confirmation)
+                .running(running)
                 .on_toggle_expand(cx.listener({
                     let id = tool_call.id.clone();
                     move |this, _event, window, cx| {
                         this.toggle_tool_call_expansion(entry_ix, &id, window, cx);
                     }
                 }))
-                .when(terminal_data.is_process_backed(), |header| {
+                .when(active && terminal_data.is_process_backed(), |header| {
                     header.on_stop({
                         let terminal = terminal.clone();
                         cx.listener(move |this, _event, _window, cx| {
@@ -13811,7 +13967,7 @@ impl ThreadView {
                         })
                     })
                 })
-                .when(terminal_data.can_cancel(), |header| {
+                .when(active && terminal_data.can_cancel(), |header| {
                     let terminal_id = terminal_data.id().clone();
                     header
                         .on_stop(cx.listener(move |this, _event, _window, cx| {
@@ -13883,9 +14039,7 @@ impl ThreadView {
                     cx,
                 ))
             })
-            .children(
-                generic_permissions.filter(|_| tool_call.terminals().next() == Some(terminal)),
-            )
+            .children(generic_permissions.filter(|_| first_terminal))
             .into_any()
     }
 
@@ -14008,6 +14162,11 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let has_terminals = tool_call.terminals().next().is_some();
+        let running = is_live_turn
+            && matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending | ToolCallStatus::InProgress
+            );
 
         // Give every tool-call subtree a unique element-id prefix derived from
         // the globally-unique tool call id and the layout. This single wrapper
@@ -14047,11 +14206,13 @@ impl ThreadView {
                         cx,
                     ))
                 } else if Self::is_plan_tool_call(tool_call) {
-                    this.child(div().px_5().child(self.render_plan_card(tool_call, cx)))
+                    this.child(
+                        div().px_5().child(self.render_plan_card(tool_call, running, cx)),
+                    )
                 } else if let Some(answers) = Self::ask_user_answers(tool_call) {
                     this.child(Self::render_ask_user_answers(answers, cx))
                 } else if Self::is_todo_tool_call(tool_call) {
-                    this.child(self.render_todo_update(tool_call))
+                    this.child(self.render_todo_update(tool_call, running))
                 } else if has_terminals {
                     this.children(tool_call.terminals().map(|terminal| {
                         self.render_terminal_tool_call(
@@ -14072,7 +14233,7 @@ impl ThreadView {
                         tool_call,
                         focus_handle,
                         layout,
-                        is_live_turn,
+                        running,
                         window,
                         cx,
                     ))
@@ -14087,7 +14248,7 @@ impl ThreadView {
         tool_call: &ToolCall,
         focus_handle: &FocusHandle,
         layout: ToolCallLayout,
-        is_live_turn: bool,
+        running: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -14109,6 +14270,7 @@ impl ThreadView {
         let needs_confirmation =
             matches!(tool_call.status(), ToolCallStatus::WaitingForConfirmation)
                 || generic_permissions.is_some();
+        let running = running && !needs_confirmation;
         let is_terminal_tool = matches!(tool_call.kind(), acp_v2::ToolKind::Execute);
 
         let is_edit = matches!(tool_call.kind(), acp_v2::ToolKind::Edit)
@@ -14156,26 +14318,8 @@ impl ThreadView {
         // Rows with a location already open the file on click.
         let row_toggles_output = use_row_card && is_collapsible && !has_location;
 
-        let status_icon = if use_row_card {
-            match tool_call.status() {
-                ToolCallStatus::Pending | ToolCallStatus::InProgress => Some(
-                    Icon::new(IconName::LoadCircle)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2)
-                        .into_any_element(),
-                ),
-                ToolCallStatus::Completed => Some(
-                    Icon::new(IconName::Check)
-                        .size(IconSize::XSmall)
-                        .color(Color::Success)
-                        .into_any_element(),
-                ),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let completed_icon = (use_row_card && tool_call.status() == ToolCallStatus::Completed)
+            .then(|| Icon::new(IconName::Check).color(Color::Success));
 
         let grep_view = grep_output.clone().filter(|_| {
             !matches!(
@@ -14422,6 +14566,7 @@ impl ThreadView {
                             card_header_id.clone(),
                             is_open,
                         )
+                        .running(running)
                         .when(is_collapsible, |header| {
                             header.on_toggle_expand(cx.listener({
                                 let id = tool_call.id.clone();
@@ -14492,13 +14637,14 @@ impl ThreadView {
                                 has_card_header,
                                 !(layout == ToolCallLayout::Embedded && !has_card_header),
                                 row_toggles_output,
-                                is_live_turn,
+                                running,
                                 window,
                                 cx,
                             ))
                             .child(
                                 h_flex()
-                                    .when(is_collapsible || failed_or_canceled || status_icon.is_some(), |this| {
+                                    .child(tool_status_icon(running, IconSize::XSmall, completed_icon))
+                                    .when(is_collapsible || failed_or_canceled || use_row_card, |this| {
                                         let diff_for_discard = if has_diff_changes
                                             && is_cancelled_edit
                                         {
@@ -14518,7 +14664,6 @@ impl ThreadView {
                                                             .color(Color::Muted),
                                                     )
                                                 }))
-                                                .children(status_icon)
                                                 .when(row_toggles_output, |this| {
                                                     this.child(rotating_disclosure(
                                                         ("expand-output-rotation", entry_ix),
@@ -15300,29 +15445,6 @@ impl ThreadView {
         }
     }
 
-    /// The shimmering verb of a read or edit that hasn't finished.
-    fn running_tool_verb(
-        tool_call: &ToolCall,
-        is_edit: bool,
-        is_live_turn: bool,
-    ) -> Option<&'static str> {
-        if !is_live_turn
-            || !matches!(
-                tool_call.status(),
-                ToolCallStatus::Pending | ToolCallStatus::InProgress
-            )
-        {
-            return None;
-        }
-        if is_edit {
-            Some("Editing")
-        } else if matches!(tool_call.kind(), acp_v2::ToolKind::Read) {
-            Some("Reading")
-        } else {
-            None
-        }
-    }
-
     /// What a running read or edit works on, replacing a label that repeats the verb. Empty while
     /// the path is still streaming in, and `None` when the label should show as is.
     fn running_tool_detail(tool_call: &ToolCall, is_edit: bool, cx: &App) -> Option<SharedString> {
@@ -15374,13 +15496,17 @@ impl ThreadView {
         use_card_layout: bool,
         show_icon: bool,
         row_toggles_output: bool,
-        is_live_turn: bool,
+        running: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let has_location = Self::tool_call_has_location(tool_call);
         let is_file = is_edit && has_location;
-        let running_verb = Self::running_tool_verb(tool_call, is_edit, is_live_turn);
+        let running_verb = match tool_call.kind() {
+            _ if running && is_edit => Some("正在编辑"),
+            acp_v2::ToolKind::Read if running => Some("正在读取"),
+            _ => None,
+        };
         let running_detail =
             running_verb.and_then(|_| Self::running_tool_detail(tool_call, is_edit, cx));
         let title_font_size = rems(Self::tool_card_title_font_size(cx) / window.rem_size());
@@ -15526,11 +15652,11 @@ impl ThreadView {
                 )
             })
             .when_some(running_verb, |this, verb| {
-                this.child(ShimmerLabel {
-                    id: ("tool-call-running", entry_ix).into(),
-                    text: verb.into(),
-                    font_size: title_font_size,
-                })
+                this.child(
+                    Label::new(verb)
+                        .size(LabelSize::Custom(title_font_size))
+                        .color(Color::Muted),
+                )
             })
             .child(if has_location {
                 h_flex()

@@ -21,15 +21,15 @@ use markdown::{Markdown, MarkdownElement, MarkdownOptions};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    ButtonLike, CommonAnimationExt as _, ContextMenu, Divider, IconPosition, KeyBinding,
-    PopoverMenu, Tooltip, prelude::*, utils::WithRemSize,
+    ButtonLike, ContextMenu, Divider, IconPosition, KeyBinding, PopoverMenu, Tooltip, prelude::*,
+    utils::WithRemSize,
 };
 use util::ResultExt as _;
 use util::paths::PathStyle;
 use workspace::{Workspace, item::Item};
 
 use crate::{AgentPanel, BuildPlan};
-use crate::conversation_view::{ThreadView, open_link};
+use crate::conversation_view::{ThreadView, open_link, tool_status_icon};
 use crate::model_draft::ModelDraft;
 use crate::model_selector_popover::ModelSelectorPopover;
 use crate::thread_metadata_store::ThreadMetadataStore;
@@ -318,11 +318,7 @@ impl ThreadView {
 
     /// An `update_todos` call renders as one line naming the change; the list
     /// itself lives in the Build card and the plan bar.
-    pub(crate) fn render_todo_update(&self, tool_call: &ToolCall) -> AnyElement {
-        let loading = matches!(
-            tool_call.status(),
-            ToolCallStatus::Pending | ToolCallStatus::InProgress
-        );
+    pub(crate) fn render_todo_update(&self, tool_call: &ToolCall, running: bool) -> AnyElement {
         let (icon, color, action, detail) = match tool_call.status() {
             ToolCallStatus::Pending | ToolCallStatus::InProgress => (
                 IconName::LoadCircle,
@@ -354,17 +350,13 @@ impl ThreadView {
             }
             _ => (IconName::Close, Color::Error, "更新待办失败".to_string(), None),
         };
-        let icon = Icon::new(icon).size(IconSize::Small).color(color);
+        let settled = (!running).then(|| Icon::new(icon).color(color));
 
         h_flex()
             .py_1()
             .gap_1p5()
             .min_w_0()
-            .child(if loading {
-                icon.with_rotate_animation(2).into_any_element()
-            } else {
-                icon.into_any_element()
-            })
+            .child(tool_status_icon(running, IconSize::Small, settled))
             .child(Label::new(action).color(Color::Muted))
             .when_some(detail, |this, detail| this.child(Label::new(detail).truncate()))
             .into_any_element()
@@ -461,7 +453,12 @@ impl ThreadView {
     }
 
     /// The card shown in the conversation for a `create_plan` tool call.
-    pub(crate) fn render_plan_card(&self, tool_call: &ToolCall, cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn render_plan_card(
+        &self,
+        tool_call: &ToolCall,
+        running: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let input = tool_call.raw_input.as_ref();
         let path = Self::plan_path(tool_call);
         let failed = matches!(
@@ -495,7 +492,13 @@ impl ThreadView {
             .border_color(Self::card_border_color(cx))
             .bg(cx.theme().colors().editor_background)
             .child(
-                Label::new(status_label).color(if failed { Color::Error } else { Color::Muted }),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(status_label)
+                            .color(if failed { Color::Error } else { Color::Muted }),
+                    )
+                    .child(tool_status_icon(running, IconSize::Small, None)),
             )
             .child(
                 Label::new(title.to_owned())
