@@ -16304,8 +16304,11 @@ impl ThreadView {
                         .absolute()
                         .bottom_0()
                         .left_0()
-                        .right(if expanded { DIFF_SCROLLBAR_WIDTH } else { px(0.) })
-                        .pb(DIFF_SCROLLBAR_WIDTH + px(1.))
+                        .right_0()
+                        .when(expanded, |this| {
+                            this.right(DIFF_SCROLLBAR_WIDTH)
+                                .pb(DIFF_SCROLLBAR_WIDTH + px(1.))
+                        })
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(editor_bg.opacity(0.), 0.),
@@ -16320,6 +16323,7 @@ impl ThreadView {
                                 .aria_expanded(expanded)
                                 .w_full()
                                 .h_5()
+                                .when(expanded, |this| this.pt_2())
                                 .justify_center()
                                 .cursor_pointer()
                                 // Keep the card hovered while preventing clicks on the code below.
@@ -16342,6 +16346,7 @@ impl ThreadView {
                                                 DIFF_EXPANDED_LINES
                                             }),
                                         });
+                                        editor.set_show_horizontal_scrollbar(!expanded, cx);
                                         editor.set_show_vertical_scrollbar(!expanded, cx);
                                         editor.set_vertical_wheel_scroll(
                                             if expanded {

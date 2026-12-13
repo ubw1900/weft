@@ -1721,7 +1721,7 @@ fn create_multibuffer_diff_editor(
         editor.disable_expand_excerpt_buttons(cx);
         editor.set_show_vertical_scrollbar(false, cx);
         editor.set_vertical_wheel_scroll(editor::scroll::VerticalWheelScroll::Never, cx);
-        editor.set_show_horizontal_scrollbar(true, cx);
+        editor.set_show_horizontal_scrollbar(false, cx);
         editor.set_horizontal_scrollbar_hover_group(DIFF_PREVIEW_GROUP, cx);
         editor.set_scrollbar_width(DIFF_SCROLLBAR_WIDTH, cx);
         editor.set_show_wrap_guides(false, cx);
