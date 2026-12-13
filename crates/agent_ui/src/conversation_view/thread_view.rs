@@ -1481,12 +1481,11 @@ fn ease_out_cubic(delta: f32) -> f32 {
     1. - (1. - delta).powi(3)
 }
 
-/// Cursor's row entrance: fades in while rising, once when `child` first mounts.
-fn enter_on_mount(id: impl Into<ElementId>, child: impl IntoElement) -> impl IntoElement {
-    div().relative().child(child).with_animation(
+fn fade_on_mount(id: impl Into<ElementId>, child: impl IntoElement) -> impl IntoElement {
+    div().child(child).with_animation(
         id,
         Animation::new(ENTRANCE_DURATION).with_easing(ease_out_cubic),
-        |container, delta| container.opacity(delta).top(ENTRANCE_RISE * (1. - delta)),
+        |container, delta| container.opacity(delta),
     )
 }
 
@@ -10726,7 +10725,7 @@ impl ThreadView {
                     };
                     // The rows continuing a chunk come into view with its first.
                     if is_entering && !enters_with_text && part.begins_chunk(chunk_ix) {
-                        enter_on_mount(turn_enter_id("step", (entry_ix, chunk_ix)), piece)
+                        fade_on_mount(turn_enter_id("step", (entry_ix, chunk_ix)), piece)
                             .into_any_element()
                     } else {
                         piece
@@ -12449,28 +12448,6 @@ impl ThreadView {
             true,
             Some(TurnFinish::default()),
         );
-    }
-
-    pub(crate) fn is_latest_turn_folding(&self, cx: &App) -> bool {
-        let entries = self.thread.read(cx).entries();
-        if entries.is_empty() {
-            return false;
-        }
-        let last = entries.len().saturating_sub(1);
-        let turn_start = entries[..last]
-            .iter()
-            .rposition(is_turn_start)
-            .map_or(0, |ix| ix + 1);
-        let folds = self.turn_folds.borrow();
-        folds.get(&turn_start).is_some_and(|turn_fold| {
-            turn_fold.fold.advancing
-                || (turn_fold.target == Some(false)
-                    && turn_fold
-                        .fold
-                        .rows
-                        .values()
-                        .any(|step| step.state.get().animating))
-        })
     }
 
     pub(crate) fn mark_entry_entered(&mut self, entry_ix: usize) {

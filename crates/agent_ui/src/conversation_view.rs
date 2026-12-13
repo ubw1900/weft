@@ -2563,11 +2563,6 @@ impl ConversationView {
                         if !is_generating {
                             active.thread_retry_status.take();
                             active.clear_auto_expand_tracking(cx);
-                            if active.list_state.is_following_tail()
-                                && !active.is_latest_turn_folding(cx)
-                            {
-                                active.list_state.scroll_to_end();
-                            }
                         }
                         active.sync_generating_indicator(cx);
                     });

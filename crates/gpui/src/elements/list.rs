@@ -11,7 +11,7 @@ use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, FocusId, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, Overflow, Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, Size,
-    Style, StyleRefinement, Styled, Window, point, px, size,
+    SpringConfig, SpringState, Style, StyleRefinement, Styled, Window, point, px, size,
 };
 use collections::VecDeque;
 use refineable::Refineable as _;
@@ -198,9 +198,8 @@ struct StateInner {
     smooth_scroll_tick_scheduled: bool,
     /// See [`ListState::set_smooth_follow_tail`].
     smooth_follow_tail: bool,
-    /// The vsync and available width and height of the last layout that followed the tail, which
-    /// the next layout glides on from; `None` jumps to the end.
-    tail_glide_from: Option<(Instant, Option<Pixels>, Pixels)>,
+    /// `None` jumps to the end instead of continuing the previous layout's glide.
+    tail_glide_from: Option<TailGlide>,
     /// See [`ListState::hold_scroll_position`].
     scroll_position_held: bool,
     retention: RowRetention,
@@ -214,8 +213,17 @@ struct StateInner {
     last_painted_scroll: Option<LastPaintedScroll>,
 }
 
-/// How close a list gliding to its tail gets before it jumps the rest of the way.
-const TAIL_GLIDE_SNAP: Pixels = px(0.5);
+struct TailGlide {
+    frame: Instant,
+    width: Option<Pixels>,
+    height: Pixels,
+    /// Position is the subpixel remainder relative to the painted scroll anchor. Keeping it
+    /// relative lets rows above the viewport change height without moving the visible text.
+    motion: SpringState,
+}
+
+// Critical damping carries velocity across line wraps without bouncing past the tail.
+const TAIL_GLIDE_SPRING: SpringConfig = SpringConfig::new(676., 52., 1.);
 
 /// Wheel notches being spread over several frames as a glide, on Chromium's wheel curve
 /// (`cc::ScrollOffsetAnimationCurve`): an ease-in-out segment whose duration shrinks with its
@@ -1221,6 +1229,7 @@ impl ListState {
         {
             anchor.pending_end = false;
         }
+        state.tail_glide_from = None;
         state.follow_state.stop_following();
     }
 
@@ -1452,19 +1461,15 @@ impl StateInner {
     /// or `None` to jump to the end.
     fn tail_glide_step(
         &self,
-        glide_from: Option<(Instant, Option<Pixels>, Pixels)>,
+        glide: TailGlide,
         available_width: Option<Pixels>,
         available_height: Pixels,
         padding: &Edges<Pixels>,
         window: &Window,
-    ) -> Option<ListOffset> {
-        // Chasing the end exponentially follows content that keeps growing without restarting a
-        // curve each frame; this covers 95% of the way in about 210ms.
-        const TIME_CONSTANT: f32 = 0.07;
-        let (last_frame, last_width, last_height) = glide_from?;
+    ) -> Option<(ListOffset, SpringState)> {
         if !self.follow_state.is_following()
-            || last_width != available_width
-            || last_height != available_height
+            || glide.width != available_width
+            || glide.height != available_height
         {
             return None;
         }
@@ -1475,32 +1480,43 @@ impl StateInner {
         let position = self.scroll_top(&anchor);
         let end = (self.items.summary().height + padding.top + padding.bottom - available_height)
             .max(px(0.));
-        let remaining = end - position;
-        let dt = window
-            .frame_time()
-            .saturating_duration_since(last_frame)
-            .as_secs_f32();
-        // This layout measures changes since the last frame. A repeated layout of the same
-        // frame doesn't advance the glide.
-        if remaining == px(0.) || dt == 0. {
-            return Some(anchor);
+        let remaining = (end - position).0;
+        if remaining == 0. {
+            return Some((anchor, SpringState::default()));
         }
-        let min_step = px(1. / window.scale_factor());
-        let distance = remaining.abs();
-        let step = (distance * (1. - (-dt / TIME_CONSTANT).exp())).max(min_step);
-        // Finish at the measured end, not past newly appended rows that have no height yet.
-        let target = if distance - step < TAIL_GLIDE_SNAP {
+        let elapsed = window.frame_time().saturating_duration_since(glide.frame);
+        if elapsed.is_zero() {
+            return Some((anchor, glide.motion));
+        }
+        // A collapse can reverse the target while the last line is still scrolling into view.
+        let motion = if glide.motion.velocity * remaining < 0. {
+            SpringState::default()
+        } else {
+            glide.motion
+        };
+        // Time spent waiting for the next chunk isn't time spent scrolling toward it.
+        let dt = elapsed.as_secs_f32().min(1. / 30.);
+        let mut motion = TAIL_GLIDE_SPRING.step(motion, remaining, dt);
+        let distance_left = (remaining - motion.position) * remaining.signum();
+        let target = if distance_left <= 0.5 / window.scale_factor() {
+            motion = SpringState::default();
             end
         } else {
-            self.snap_scroll_offset(position + step * remaining.signum())
+            let snapped = self.snap_scroll_offset(position + px(motion.position));
+            let target = snapped.max(position.min(end)).min(position.max(end));
+            motion.position -= (target - position).0;
+            target
         };
         let (start, ..) = self
             .items
             .find::<ListItemSummary, _>((), &Height(target), Bias::Right);
-        Some(ListOffset {
-            item_ix: start.count,
-            offset_in_item: target - start.height,
-        })
+        Some((
+            ListOffset {
+                item_ix: start.count,
+                offset_in_item: target - start.height,
+            },
+            motion,
+        ))
     }
 
     fn snap_scroll_offset(&self, offset: Pixels) -> Pixels {
@@ -1591,6 +1607,7 @@ impl StateInner {
         }
 
         if delta.y > px(0.) {
+            self.tail_glide_from = None;
             self.follow_state.stop_following();
         }
 
@@ -1755,22 +1772,23 @@ impl StateInner {
         let mut max_item_width = px(0.);
         let mut scroll_top = self.logical_scroll_top();
 
-        let tail_glide_from = self.tail_glide_from.take();
+        let smooth_tail = self.smooth_follow_tail && !cx.reduce_motion();
+        let tail_glide_from = self.tail_glide_from.take().filter(|_| smooth_tail);
+        let mut tail_motion = SpringState::default();
         if self.follow_state.is_following()
             || self.scroll_anchor.is_some_and(|anchor| anchor.pending_end)
         {
-            scroll_top = self
-                .tail_glide_step(
-                    tail_glide_from,
-                    available_width,
-                    available_height,
-                    padding,
-                    window,
-                )
-                .unwrap_or(ListOffset {
+            if let Some((next, motion)) = tail_glide_from.and_then(|glide| {
+                self.tail_glide_step(glide, available_width, available_height, padding, window)
+            }) {
+                scroll_top = next;
+                tail_motion = motion;
+            } else {
+                scroll_top = ListOffset {
                     item_ix: self.items.summary().count,
                     offset_in_item: px(0.),
-                });
+                };
+            }
             self.set_scroll_anchor(Some(scroll_top));
         }
 
@@ -2043,22 +2061,32 @@ impl StateInner {
             }
         }
 
-        if self.smooth_follow_tail && self.follow_state.is_following() && !cx.reduce_motion() {
+        if smooth_tail && self.follow_state.is_following() {
             let end = (self.items.summary().height + padding.top + padding.bottom
                 - available_height)
                 .max(px(0.));
-            // A last row this layout didn't reach has no height to glide toward, so the next
-            // layout jumps to the end instead.
             let reached_end = self
                 .items
                 .last()
                 .is_none_or(|item| item.size_hint().is_some());
-            if reached_end {
-                self.tail_glide_from =
-                    Some((window.frame_time(), available_width, available_height));
-            }
             let position = self.scroll_top(&scroll_top).max(px(0.));
-            if !reached_end || (end - position).abs() >= TAIL_GLIDE_SNAP {
+            let moving = (end - position).abs() >= px(0.5 / window.scale_factor());
+            // A burst may extend past the measured overdraw. Glide through the known rows
+            // while the next layout measures more, rather than jumping over the whole burst.
+            if reached_end || (moving && end > position) || self.retention.deferred_overdraw {
+                self.tail_glide_from = Some(TailGlide {
+                    frame: window.frame_time(),
+                    width: available_width,
+                    height: available_height,
+                    motion: if moving {
+                        tail_motion
+                    } else {
+                        SpringState::default()
+                    },
+                });
+            }
+            // Deferred overdraw already schedules the next layout in `prepaint_list_contents`.
+            if (!reached_end || moving) && !self.retention.deferred_overdraw {
                 let boundary = self.boundary.clone();
                 let view = window.current_view();
                 window.on_next_frame(move |_, cx| request_list_redraw(boundary, view, cx));

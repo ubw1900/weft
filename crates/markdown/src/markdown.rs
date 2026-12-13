@@ -71,7 +71,6 @@ const MERMAID_MAX_ZOOM: f32 = 2.0;
 const MERMAID_ZOOM_SNAP_TOLERANCE: f32 = 0.05;
 const MERMAID_ZOOM_DEBOUNCE: Duration = Duration::from_millis(300);
 const STREAMED_ENTRANCE_DURATION: Duration = Duration::from_millis(160);
-const STREAMED_ENTRANCE_RISE: Pixels = px(8.);
 /// Larger deferred sources are only parsed in the background, so laying them out doesn't stall a frame.
 const SYNC_FIRST_PARSE_MAX_LEN: usize = 32 * 1024;
 
@@ -2401,8 +2400,7 @@ impl MarkdownElement {
         self
     }
 
-    /// Fades text in as it streams, and raises blocks into place as they first appear. Once
-    /// enabled for a Markdown, text appended to it later enters the same way.
+    /// Fades in new blocks and text appended to existing blocks as they stream.
     pub fn animate_streamed_text(mut self, animate: bool) -> Self {
         self.animate_streamed_text = animate;
         self
@@ -5027,8 +5025,7 @@ struct BlockEntrance {
     progress: f32,
 }
 
-/// Fades and raises a block into place without adding a layout node, so the block's margins
-/// still collapse and its measured geometry is already final.
+/// Fades in a block without adding a layout node so its margins still collapse.
 struct EnteringBlock {
     child: AnyElement,
     progress: f32,
@@ -5065,11 +5062,8 @@ impl Element for EnteringBlock {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let offset = point(px(0.), STREAMED_ENTRANCE_RISE * (1. - self.progress));
         window.with_element_opacity(Some(self.progress), |window| {
-            window.with_element_offset(offset, |window| {
-                self.child.prepaint(window, cx);
-            })
+            self.child.prepaint(window, cx);
         });
     }
 
