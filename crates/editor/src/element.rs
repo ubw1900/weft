@@ -10183,22 +10183,6 @@ impl Element for EditorElement {
 
                     self.paint_sticky_headers(layout, window, cx);
                     self.paint_minimap(layout, window, cx);
-                    // Diff previews end in a plain strip that holds the horizontal scrollbar
-                    // above the host's bottom fade, as Cursor does. Snippet-mode diffs disable
-                    // line signs, so gate on AutoHeight + horizontal scrollbar instead of
-                    // `show_diff_line_signs`.
-                    if matches!(layout.mode, EditorMode::AutoHeight { .. })
-                        && self.editor.read(cx).show_scrollbars.horizontal
-                    {
-                        window.paint_quad(fill(
-                            Bounds::from_anchor_and_size(
-                                gpui::Anchor::BottomLeft,
-                                layout.hitbox.bottom_left(),
-                                size(layout.hitbox.size.width, self.style.scrollbar_width),
-                            ),
-                            cx.theme().colors().editor_background,
-                        ));
-                    }
                     self.paint_scrollbars(layout, window, cx);
                     self.paint_edit_prediction_popover(layout, window, cx);
                     self.paint_mouse_context_menu(layout, window, cx);

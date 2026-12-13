@@ -16195,14 +16195,14 @@ impl ThreadView {
                     (IconName::ChevronDown, "展开修改")
                 };
                 let editor_bg = cx.theme().colors().editor_background;
-                // Leave the editor's scrollbar tracks available for dragging.
+                // Extend the fade to the bottom but keep the toggle off the scrollbar tracks.
                 this.child(
                     div()
                         .absolute()
-                        .bottom(DIFF_SCROLLBAR_WIDTH + px(1.))
+                        .bottom_0()
                         .left_0()
                         .right(if expanded { DIFF_SCROLLBAR_WIDTH } else { px(0.) })
-                        .h_5()
+                        .pb(DIFF_SCROLLBAR_WIDTH + px(1.))
                         .bg(linear_gradient(
                             180.,
                             linear_color_stop(editor_bg.opacity(0.), 0.),
@@ -16215,7 +16215,8 @@ impl ThreadView {
                                 .tab_index(0)
                                 .aria_label(label)
                                 .aria_expanded(expanded)
-                                .size_full()
+                                .w_full()
+                                .h_5()
                                 .justify_center()
                                 .cursor_pointer()
                                 // Keep the card hovered while preventing clicks on the code below.
