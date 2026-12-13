@@ -12955,11 +12955,6 @@ impl ThreadView {
                     .text_color(detail_color)
                     .child(detail),
             )
-            .child(tool_status_icon(
-                is_live_turn && group.running && !is_open,
-                IconSize::XSmall,
-                None,
-            ))
             .child(fade_in_when(
                 SharedString::from(format!("{id}-chevron")),
                 chevron_visible,

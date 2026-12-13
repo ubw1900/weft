@@ -1940,6 +1940,13 @@ impl Thread {
             )
     }
 
+    fn read_file_error_content(
+        tool_result: &LanguageModelToolResult,
+    ) -> Option<Vec<acp_v2::ToolCallContent>> {
+        (tool_result.is_error && tool_result.tool_name.as_ref() == ReadFileTool::NAME)
+            .then(|| vec![tool_result.text_contents().into()])
+    }
+
     fn tool_result_content_for_replay(
         tool_result: &LanguageModelToolResult,
     ) -> Option<Vec<acp_v2::ToolCallContent>> {
@@ -1948,7 +1955,7 @@ impl Thread {
             .iter()
             .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)));
         if !has_image && tool_result.output.is_some() {
-            return None;
+            return Self::read_file_error_content(tool_result);
         }
 
         let content = tool_result
@@ -4156,6 +4163,9 @@ impl Thread {
                 } else {
                     acp_v2::ToolCallStatus::Completed
                 });
+                if let Some(content) = Self::read_file_error_content(&tool_result) {
+                    return update.content(content);
+                }
                 if retains_raw_output && let Some(output) = tool_result.output.clone() {
                     update.raw_output(output)
                 } else {
