@@ -563,7 +563,7 @@ impl AgentTool for GrepTool {
             };
             drop(cancel);
 
-            let (mut output, status) = render_results(&results, &input, after_context);
+            let (mut output, status) = render_results(&results, &input, 0);
             if event_stream.project_only && let Some(thread) = self.thread.upgrade() {
                 thread.update(cx, |thread, _| {
                     thread.context_search_greps.record(&input, &results, status);
