@@ -322,9 +322,6 @@ impl AgentTool for GrepTool {
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         let project = self.project.clone();
-        let settings = AgentSettings::get_global(cx);
-        let before_context = settings.grep_context_before;
-        let after_context = settings.grep_context_after;
         cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|e| e.to_string())?;
             if input.limit == Some(0) {
@@ -471,8 +468,8 @@ impl AgentTool for GrepTool {
                 pattern: input.pattern.clone(),
                 fixed_strings: input.literal,
                 ignore_case: input.ignore_case,
-                before_context,
-                after_context,
+                before_context: 0,
+                after_context: 0,
                 globs: input.glob.iter().cloned().collect(),
                 hidden: true,
                 output_mode: match input.output_mode {

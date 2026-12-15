@@ -6912,8 +6912,6 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `commit_message_include_project_rules` | `true`                                          | Include project instruction files when generating Git commit messages.                                |
 | `expand_edit_card`                     | `true`                                          | Expand new edit cards to show diffs.                                                                  |
 | `expand_terminal_card`                 | `true`                                          | Expand new terminal cards to show output.                                                             |
-| `grep_context_before`                  | `0`                                             | Include up to 5 lines before each match in agent grep content results.                                 |
-| `grep_context_after`                   | `0`                                             | Include up to 10 lines after each match in agent grep content results.                                 |
 | `thinking_display`                     | `"auto"`                                        | Thinking-block presentation: `"auto"`, `"preview"`, `"always_expanded"`, or `"always_collapsed"`.     |
 | `cancel_generation_on_terminal_stop`   | `true`                                          | Cancel generation when clicking the terminal tool's Stop button.                                      |
 | `use_modifier_to_send`                 | `false`                                         | Require the platform's primary modifier with Enter to send messages.                                  |

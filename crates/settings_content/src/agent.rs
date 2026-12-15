@@ -290,12 +290,6 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub expand_terminal_card: Option<bool>,
-    /// Lines to include before each agent grep match. Default: 0.
-    #[schemars(range(min = 0, max = 5))]
-    pub grep_context_before: Option<usize>,
-    /// Lines to include after each agent grep match. Default: 0.
-    #[schemars(range(min = 0, max = 10))]
-    pub grep_context_after: Option<usize>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
     /// Default: auto

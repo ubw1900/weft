@@ -7948,32 +7948,6 @@ pub(crate) fn ai_settings_data(cx: &App) -> Vec<SettingsPage> {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Grep 匹配前的行数",
-                description: "助手搜索代码时，每处匹配前额外返回的行数（0–5）。",
-                field: Box::new(SettingField {
-                    json_path: Some("agent.grep_context_before"),
-                    pick: |settings| settings.agent.as_ref()?.grep_context_before.as_ref(),
-                    write: |settings, value, _| {
-                        settings.agent.get_or_insert_default().grep_context_before = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Grep 匹配后的行数",
-                description: "助手搜索代码时，每处匹配后额外返回的行数（0–10）。",
-                field: Box::new(SettingField {
-                    json_path: Some("agent.grep_context_after"),
-                    pick: |settings| settings.agent.as_ref()?.grep_context_after.as_ref(),
-                    write: |settings, value, _| {
-                        settings.agent.get_or_insert_default().grep_context_after = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
                 title: "思考过程显示",
                 description: "默认情况下如何显示思考块。'Auto' 在流式输出时完全展开, 完成后自动折叠。'Preview' 在流式输出时自动展开但有高度限制。'Always Expanded' 显示完整内容。'Always Collapsed' 保持折叠状态。",
                 field: Box::new(SettingField {
