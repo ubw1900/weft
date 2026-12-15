@@ -1870,6 +1870,7 @@ mod tests {
             detailed_summary: None,
             request_token_usage: Default::default(),
             turn_token_usage: Default::default(),
+            turn_cost_usd: Default::default(),
             model: None,
             profile: None,
             subagent_context: None,

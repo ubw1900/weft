@@ -24,6 +24,7 @@ collections.workspace = true
 component.workspace = true
 convert_case.workspace = true
 credentials_provider.workspace = true
+db.workspace = true
 deepseek = { workspace = true, features = ["schemars"] }
 extension.workspace = true
 extension_host.workspace = true

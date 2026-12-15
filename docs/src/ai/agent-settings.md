@@ -243,7 +243,7 @@ The agent can only request a model for a subagent, not a separate effort or spee
 The agent picks a subagent type with the `agent_type` parameter of the `spawn_agent` tool. Omitting it spawns a `general` subagent. The available types and their descriptions are listed in the agent's system prompt.
 
 - `general`: has the same tools as the parent thread by default. Its model is `agent.subagent_model`.
-- `search`: enables `read_file`, `grep`, `find_path`, `list_directory`, `diagnostics`, `fetch`, `search_web`, `terminal`, and MCP tools by default. `find_references` and `go_to_definition` are only available when the project has a running language server. Its model is `agent.subagents.search_model`.
+- `scout`: enables `read_file`, `grep`, `find_path`, `list_directory`, `diagnostics`, `fetch`, `search_web`, `terminal`, and MCP tools by default. `find_references` and `go_to_definition` are only available when the project has a running language server. Its model is `agent.subagents.search_model`. The former type name `search` remains supported unless a custom type uses that name.
 - Custom types from `agent.subagents.custom`, keyed by name. Each has a `description` the agent uses to decide when to call it, optional `instructions` added to the subagent's system prompt, an optional `model`, `tools`, and `mcp_tools`.
 
 `tools` maps built-in tool names to `true` or `false`; unlisted tools keep the type's default (enabled for custom types). `mcp_tools` turns all MCP tools on or off. A subagent only ever gets tools that the parent thread's profile also enables.

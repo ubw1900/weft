@@ -5581,6 +5581,65 @@ where
     .into_any_element()
 }
 
+fn search_model_detail(model: &language_model::LanguageModel) -> String {
+    let price = agent_settings::FastContextSearch::input_price(model)
+        .map(|price| format!("${price} / 百万输入 Token"))
+        .unwrap_or_else(|| "输入价格未知".into());
+    format!("{} · {price}", model.provider_name.0)
+}
+
+fn render_fast_context_search(_window: &mut Window, cx: &mut App) -> AnyElement {
+    use agent_settings::AgentSettings;
+
+    let settings = AgentSettings::get_global(cx);
+    let search = settings.resolve_fast_context_search(cx);
+    let override_enabled = settings.fast_context_search.is_some();
+    let selected = settings.fast_context_search_model.as_ref();
+    let (label, detail) = match (&search.model, selected) {
+        (Some(model), _) => {
+            let prefix = if selected.is_none() { "自动 · " } else { "" };
+            (format!("{prefix}{}", model.name.0), search_model_detail(model))
+        }
+        (None, Some(selection)) => (
+            selection.model.clone(),
+            format!("{} · 模型不可用，请重新选择", selection.provider.0),
+        ),
+        (None, None) => ("自动".into(), "无已知价格的可用模型，请手动选择".into()),
+    };
+    let set_enabled = |enabled: Option<bool>, cx: &mut App| {
+        settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
+            settings.agent.get_or_insert_default().fast_context_search = enabled;
+        });
+    };
+
+    v_flex()
+        .min_w_0()
+        .gap_1()
+        .items_end()
+        .child(
+            h_flex()
+                .gap_2()
+                .when(override_enabled, |row| {
+                    row.child(
+                        IconButton::new("reset-search-toggle", IconName::Undo)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("恢复按价格自动开关，保留模型选择"))
+                            .on_click(move |_, _, cx| set_enabled(None, cx)),
+                    )
+                })
+                .child(
+                    Switch::new("fast-context-search", search.enabled.into())
+                        .aria_label("低成本代码检索")
+                        .on_click(move |state, _, cx| {
+                            set_enabled(Some(*state == ToggleState::Selected), cx);
+                        }),
+                ),
+        )
+        .child(pages::render_search_model_picker(label.into()))
+        .child(Label::new(detail).size(LabelSize::Small).color(Color::Muted))
+        .into_any_element()
+}
+
 fn render_language_model_dropdown(
     field: SettingField<settings::LanguageModelSelection>,
     file: SettingsUiFile,

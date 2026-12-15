@@ -28,16 +28,19 @@ fn swatch(color: Hsla) -> Div {
 #[derive(IntoElement)]
 pub(super) struct ContextUsagePanel {
     breakdown: ContextBreakdown,
+    cost_usd: Option<f64>,
     on_close: CloseHandler,
 }
 
 impl ContextUsagePanel {
     pub fn new(
         breakdown: ContextBreakdown,
+        cost_usd: Option<f64>,
         on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             breakdown,
+            cost_usd,
             on_close: Box::new(on_close),
         }
     }
@@ -131,6 +134,22 @@ impl RenderOnce for ContextUsagePanel {
                 humanize_token_count(cache.uncached),
             )));
 
+        let cost = self
+            .cost_usd
+            .filter(|amount| amount.is_finite() && *amount >= 0.)
+            .map(|amount| format!("${amount:.2}"))
+            .unwrap_or_else(|| "—".to_string());
+        let cost_row = row(
+            hsla(45. / 360., 0.75, 0.60, 1.),
+            "对话费用".into(),
+            cost,
+            Color::Default,
+        )
+        .id("context-usage-conversation-cost")
+        .tooltip(Tooltip::text(
+            "按模型参考价估算或由服务商提供，实际费用以账单为准。缺少美元价格时显示 —。",
+        ));
+
         v_flex()
             .id("context-usage-panel")
             .occlude()
@@ -145,5 +164,6 @@ impl RenderOnce for ContextUsagePanel {
             .child(legend)
             .child(Divider::horizontal())
             .child(cache_row)
+            .child(cost_row)
     }
 }

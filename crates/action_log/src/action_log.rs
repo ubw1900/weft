@@ -425,11 +425,7 @@ impl ActionLog {
     /// Starts recording the original contents of files the agent changes for the
     /// user message `id`. Calling it again for the same message is a no-op.
     pub fn begin_checkpoint(&mut self, id: SharedString) {
-        if self
-            .checkpoints
-            .iter()
-            .any(|checkpoint| checkpoint.id == id)
-        {
+        if self.checkpoint_index(&id).is_some() {
             return;
         }
         self.checkpoints.push(Arc::new(Checkpoint {
@@ -439,13 +435,23 @@ impl ActionLog {
         self.checkpoint_candidates.clear();
     }
 
-    /// Files that `restore_checkpoint(id)` would rewrite or delete.
-    pub fn checkpoint_paths_since(&self, id: &SharedString) -> Vec<PathBuf> {
-        let Some(ix) = self
-            .checkpoints
+    fn checkpoint_index(&self, id: &SharedString) -> Option<usize> {
+        self.checkpoints
             .iter()
             .position(|checkpoint| &checkpoint.id == id)
-        else {
+    }
+
+    pub fn keep_edits_on_rewind(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if let Some(ix) = self.checkpoint_index(id) {
+            self.checkpoints.truncate(ix);
+            self.checkpoint_candidates.clear();
+        }
+        self.keep_all_edits(cx);
+    }
+
+    /// Files that `restore_checkpoint(id)` would rewrite or delete.
+    pub fn checkpoint_paths_since(&self, id: &SharedString) -> Vec<PathBuf> {
+        let Some(ix) = self.checkpoint_index(id) else {
             return Vec::new();
         };
         let mut paths = Vec::new();
@@ -467,11 +473,7 @@ impl ActionLog {
         id: &SharedString,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let Some(ix) = self
-            .checkpoints
-            .iter()
-            .position(|checkpoint| &checkpoint.id == id)
-        else {
+        let Some(ix) = self.checkpoint_index(id) else {
             return Task::ready(Ok(()));
         };
 

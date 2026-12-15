@@ -27,6 +27,8 @@ pub(crate) use skill_creator::{
 #[cfg(test)]
 pub(crate) use skills_setup::displayed_skills;
 pub(crate) use skills_setup::{DeletedSkill, render_skills_setup_page};
-pub(crate) use subagents_page::{SubagentForm, render_add_subagent_button, render_subagents_page};
+pub(crate) use subagents_page::{
+    SubagentForm, render_add_subagent_button, render_search_model_picker, render_subagents_page,
+};
 #[cfg(test)]
 pub(crate) use skills_setup::{copy_skill_share_link, trash_skill};

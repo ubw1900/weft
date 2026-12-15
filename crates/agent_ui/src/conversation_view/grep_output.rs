@@ -56,6 +56,7 @@ pub(crate) struct GrepFile {
     pub path: SharedString,
     pub file_name: SharedString,
     pub dir: SharedString,
+    pub read_ranges: Option<SharedString>,
     pub first_line: Option<u32>,
     pub count: usize,
     pub lines: Option<GrepLines>,
@@ -103,7 +104,10 @@ impl GrepOutput {
 
     pub fn parse(tool_call: &ToolCall, include_details: bool) -> Option<Self> {
         let raw_input = tool_call.raw_input.clone()?;
-        let params: GrepToolInput = serde_json::from_value(raw_input.clone()).ok()?;
+        // Older threads stored the context width in the tool call itself.
+        let mut params = raw_input.clone();
+        params.as_object_mut()?.remove("context");
+        let params: GrepToolInput = serde_json::from_value(params).ok()?;
         let raw_text = tool_call
             .raw_output
             .as_ref()
@@ -281,22 +285,42 @@ fn parse_results(text: &str, params: &GrepToolInput, include_details: bool) -> O
                 let path = block_lines.next()?;
                 paths.insert(path);
                 let mut lines = Vec::new();
+                let mut read_ranges = Vec::new();
                 let mut first_line = None;
+                let mut match_count = 0;
                 for line in block_lines {
-                    if line.starts_with(GREP_CHUNK_NOTE_PREFIX) {
+                    if let Some(note) = line.strip_prefix(GREP_CHUNK_NOTE_PREFIX) {
+                        if include_details
+                            && let Some((range, _)) = note.split_once([',', ')'])
+                            && range.starts_with('L')
+                            && !read_ranges.contains(&range)
+                        {
+                            read_ranges.push(range);
+                        }
                         continue;
                     }
-                    let (number, text) = line.split_once(": ")?;
+                    let (prefix, text) = line.split_once(' ')?;
+                    let (number, is_match) = if let Some(number) = prefix.strip_suffix(':') {
+                        (number, true)
+                    } else {
+                        (prefix.strip_suffix('-')?, false)
+                    };
                     let number = number.parse::<u32>().ok()?;
-                    first_line.get_or_insert(number);
-                    results.total += 1;
+                    if is_match {
+                        first_line.get_or_insert(number);
+                        match_count += 1;
+                    }
                     if include_details {
-                        lines.push((number, text));
+                        lines.push((number, text, is_match));
                     }
                 }
                 let first_line = first_line?;
+                results.total += match_count;
                 if include_details {
-                    let mut file = GrepFile::new(path, Some(first_line), lines.len());
+                    let mut file = GrepFile::new(path, Some(first_line), match_count);
+                    if !read_ranges.is_empty() {
+                        file.read_ranges = Some(read_ranges.join("、").into());
+                    }
                     file.lines = Some(GrepLines::new(&lines, matcher.as_ref()));
                     results.files.push(file);
                 }
@@ -331,6 +355,7 @@ impl GrepFile {
             path: path.to_string().into(),
             file_name: file_name.to_string().into(),
             dir: dir.to_string().into(),
+            read_ranges: None,
             first_line,
             count,
             lines: None,
@@ -339,11 +364,11 @@ impl GrepFile {
 }
 
 impl GrepLines {
-    fn new(lines: &[(u32, &str)], matcher: Option<&SearchMatcher>) -> Self {
+    fn new(lines: &[(u32, &str, bool)], matcher: Option<&SearchMatcher>) -> Self {
         // Every chunk pads its line numbers to the file's widest, so the gutters line up.
         let width = lines
             .iter()
-            .map(|(number, _)| *number)
+            .map(|(number, ..)| *number)
             .max()
             .map_or(1, |number| number.to_string().len());
         Self {
@@ -460,23 +485,26 @@ impl GrepLines {
 impl GrepChunk {
     /// Leading indentation is dropped, as search result lists do, and match ranges found in the
     /// original line are shifted to match.
-    fn new(lines: &[(u32, &str)], width: usize, matcher: Option<&SearchMatcher>) -> Self {
+    fn new(lines: &[(u32, &str, bool)], width: usize, matcher: Option<&SearchMatcher>) -> Self {
         let mut gutter = String::new();
         let mut code = String::new();
         let mut highlights = Vec::new();
         let mut line_ranges = Vec::with_capacity(lines.len());
-        for (ix, (number, text)) in lines.iter().enumerate() {
+        for (ix, &(number, text, is_match)) in lines.iter().enumerate() {
             if ix > 0 {
                 gutter.push('\n');
                 code.push('\n');
             }
             // Writes to a `String` are infallible.
             let _ = write!(gutter, "{number:>width$}");
+            if !is_match {
+                gutter.push('-');
+            }
             let trimmed = text.trim_start();
             let indent = text.len() - trimmed.len();
             let start = code.len();
             code.push_str(trimmed);
-            if let Some(matcher) = matcher {
+            if is_match && let Some(matcher) = matcher {
                 for (span_start, span_end) in matcher.find_spans(text).unwrap_or_default() {
                     let span_start = span_start.max(indent);
                     if span_end > span_start {
@@ -491,7 +519,7 @@ impl GrepChunk {
             code: code.into(),
             matches: highlights,
             line_ranges,
-            line_numbers: lines.iter().map(|(number, _)| *number).collect(),
+            line_numbers: lines.iter().map(|(number, ..)| *number).collect(),
             syntax: OnceLock::new(),
             styled: Mutex::new(None),
         }

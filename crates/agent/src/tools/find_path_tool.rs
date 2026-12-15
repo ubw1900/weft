@@ -145,8 +145,9 @@ impl AgentTool for FindPathTool {
                 error: e.to_string(),
             })?;
 
-            let search_paths_task =
-                cx.update(|cx| search_paths(&input.glob, input.path.as_deref(), project, cx));
+            let search_paths_task = cx.update(|cx| {
+                search_paths(&input.glob, input.path.as_deref(), project, event_stream.project_only, cx)
+            });
 
             let matches = futures::select! {
                 result = search_paths_task.fuse() => result.map_err(|e| FindPathToolOutput::Error { error: e.to_string() })?,
@@ -239,6 +240,7 @@ fn search_paths(
     glob: &str,
     path: Option<&str>,
     project: Entity<Project>,
+    project_only: bool,
     cx: &mut App,
 ) -> Task<Result<Vec<PathBuf>>> {
     let path_style = project.read(cx).path_style(cx);
@@ -260,6 +262,7 @@ fn search_paths(
     let snapshots: Vec<_> = project
         .read(cx)
         .worktrees(cx)
+        .filter(|worktree| !project_only || worktree.read(cx).is_visible())
         .filter(|worktree| {
             directory
                 .as_ref()
@@ -293,7 +296,8 @@ fn search_paths(
                     break;
                 }
                 // Same visibility rules as `list_directory` and `grep`.
-                if global_settings.is_path_private(&entry.path)
+                if (project_only && entry.is_external)
+                    || global_settings.is_path_private(&entry.path)
                     || global_settings.is_path_excluded(&entry.path)
                     || worktree_settings.is_path_private(&entry.path)
                     || worktree_settings.is_path_excluded(&entry.path)
@@ -479,7 +483,7 @@ mod test {
         cx.run_until_parked();
 
         let matches = cx
-            .update(|cx| search_paths("*.rs", None, project.clone(), cx))
+            .update(|cx| search_paths("*.rs", None, project.clone(), false, cx))
             .await
             .unwrap();
         assert_eq!(matches[0], PathBuf::from(path!("/root/b.rs")));
@@ -493,7 +497,7 @@ mod test {
         cx: &mut TestAppContext,
     ) -> Result<Vec<PathBuf>> {
         let mut matches = cx
-            .update(|cx| search_paths(glob, path, project.clone(), cx))
+            .update(|cx| search_paths(glob, path, project.clone(), false, cx))
             .await?;
         matches.sort();
         Ok(matches)
@@ -525,7 +529,7 @@ mod test {
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
 
         let matches = cx
-            .update(|cx| search_paths("**/*.*", None, project.clone(), cx))
+            .update(|cx| search_paths("**/*.*", None, project.clone(), false, cx))
             .await
             .unwrap();
         assert_eq!(matches, &[PathBuf::from(path!("/root/main.rs"))]);

@@ -69,7 +69,7 @@ pub struct ThreadsSidebarSettingsContent {
     /// Values range from 200 to 800, matching the widths the sidebar can be
     /// dragged to. Values outside that range are clamped into it.
     ///
-    /// Default: 300
+    /// Default: 230
     #[schemars(range(min = 200, max = 800))]
     pub default_width: Option<crate::PixelSetting>,
 }
@@ -139,6 +139,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub code_mode: Option<bool>,
+    /// Enable low-cost code search. When unset, enable it if the selected model costs
+    /// at most $0.50 per million non-cached input tokens.
+    pub fast_context_search: Option<bool>,
+    /// Model for code search. When unset, use the lowest known input price
+    /// across configured providers, which may differ from the main provider.
+    pub fast_context_search_model: Option<LanguageModelSelection>,
     /// Whether to show the agent panel button in the status bar.
     ///
     /// Default: true
@@ -284,6 +290,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub expand_terminal_card: Option<bool>,
+    /// Lines to include before each agent grep match. Default: 0.
+    #[schemars(range(min = 0, max = 5))]
+    pub grep_context_before: Option<usize>,
+    /// Lines to include after each agent grep match. Default: 0.
+    #[schemars(range(min = 0, max = 10))]
+    pub grep_context_after: Option<usize>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
     /// Default: auto
@@ -550,7 +562,7 @@ pub enum SystemExtraRuleTarget {
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct AgentProfileContent {
     pub name: Arc<str>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_profile_tools")]
     #[schemars(schema_with = "agent_profile_tools_schema")]
     pub tools: IndexMap<Arc<str>, bool>,
     /// Whether all context servers are enabled by default.
@@ -567,6 +579,17 @@ pub struct ContextServerPresetContent {
     pub tools: IndexMap<Arc<str>, bool>,
 }
 
+fn deserialize_profile_tools<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<IndexMap<Arc<str>, bool>, D::Error> {
+    let mut tools = IndexMap::<Arc<str>, bool>::deserialize(deserializer)?;
+    // Rename before merging defaults so an explicit opt-out stays disabled.
+    if let Some(enabled) = tools.shift_remove("fast_context_search") {
+        tools.entry("low_cost_code_search".into()).or_insert(enabled);
+    }
+    Ok(tools)
+}
+
 fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let tool_names = [
         "ask_user",
@@ -580,6 +603,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "go_to_definition",
         "grep",
         "list_directory",
+        "low_cost_code_search",
         "read_file",
         "rename_symbol",
         "search_web",

@@ -208,7 +208,6 @@ mod tests {
             })
             .collect::<Vec<_>>();
         IndexedFile {
-            path: "src/lib.rs".into(),
             lexical_documents: chunks
                 .iter()
                 .map(|chunk| lexical_document(&chunk.content))

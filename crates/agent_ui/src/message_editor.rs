@@ -2075,6 +2075,7 @@ pub(crate) fn preview_image_in_workspace(
     workspace.update(cx, |workspace, cx| {
         workspace.toggle_modal(window, cx, |_, cx| ImagePreviewModal {
             image,
+            zoom: 1.0,
             focus_handle: cx.focus_handle(),
         });
     });
@@ -2082,6 +2083,7 @@ pub(crate) fn preview_image_in_workspace(
 
 struct ImagePreviewModal {
     image: Arc<Image>,
+    zoom: f32,
     focus_handle: FocusHandle,
 }
 
@@ -2102,28 +2104,21 @@ impl ModalView for ImagePreviewModal {
 impl Render for ImagePreviewModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let max_width = viewport.width * 0.8;
-        let max_height = viewport.height - px(160.);
+        let preview = self.image.clone().use_render_image(window, cx).map(|image| {
+            let size = image.size(0).to_pixels(1.0);
+            let fit = (viewport.width * 0.8 / size.width)
+                .min(viewport.height * 0.8 / size.height)
+                .min(1.0);
+            let scale = fit * self.zoom;
 
-        div()
-            .id("image-preview-modal")
-            .key_context("ImagePreviewModal")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-            .p_1p5()
-            .elevation_3(cx)
-            .child(
+            div().flex_none().p_1p5().elevation_3(cx).child(
                 right_click_menu::<ContextMenu>("image-preview-context-menu")
-                    .trigger({
-                        let image = self.image.clone();
-                        move |_, _, _| {
-                            gpui::img(image)
-                                .max_w(max_width)
-                                .max_h(max_height)
-                                .object_fit(ObjectFit::Contain)
-                                .rounded_sm()
-                        }
+                    .trigger(move |_, _, _| {
+                        gpui::img(image)
+                            .w(size.width * scale)
+                            .h(size.height * scale)
+                            .object_fit(ObjectFit::Contain)
+                            .rounded_sm()
                     })
                     .menu({
                         let image = self.image.clone();
@@ -2137,6 +2132,32 @@ impl Render for ImagePreviewModal {
                         }
                     }),
             )
+        });
+
+        // Anchor to the window instead of inheriting the modal layer's top offset.
+        gpui::anchored().position(Default::default()).child(
+            h_flex()
+                .id("image-preview-modal")
+                .key_context("ImagePreviewModal")
+                .track_focus(&self.focus_handle)
+                .flex_none()
+                .w(viewport.width)
+                .h(viewport.height)
+                .justify_center()
+                .overflow_hidden()
+                .occlude()
+                .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                    let lines = event.delta.pixel_delta(px(20.)).y / px(20.);
+                    if lines != 0.0 {
+                        this.zoom = (this.zoom * 1.1_f32.powf(lines)).clamp(0.1, 20.0);
+                        cx.notify();
+                    }
+                }))
+                .children(preview),
+        )
     }
 }
 

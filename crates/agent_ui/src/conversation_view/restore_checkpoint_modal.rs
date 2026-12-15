@@ -1,21 +1,21 @@
+use acp_thread::RewindMode;
 use futures::channel::oneshot;
 use gpui::{DismissEvent, EventEmitter, FocusHandle, Focusable};
 use std::path::PathBuf;
 use ui::{AlertModal, prelude::*};
 use workspace::ModalView;
 
-/// Asks before resending an edited message restores the files changed since it was sent.
-/// Answers `true` to restore; dismissing the modal drops the sender, which reads as cancel.
+/// Dismissing without a choice drops the sender and cancels the resend.
 pub(crate) struct RestoreCheckpointModal {
     paths: Vec<PathBuf>,
-    answer: Option<oneshot::Sender<bool>>,
+    answer: Option<oneshot::Sender<RewindMode>>,
     focus_handle: FocusHandle,
 }
 
 impl RestoreCheckpointModal {
     pub(crate) fn new(
         paths: Vec<PathBuf>,
-        answer: oneshot::Sender<bool>,
+        answer: oneshot::Sender<RewindMode>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -25,9 +25,9 @@ impl RestoreCheckpointModal {
         }
     }
 
-    fn respond(&mut self, restore: bool, cx: &mut Context<Self>) {
+    fn respond(&mut self, mode: RewindMode, cx: &mut Context<Self>) {
         if let Some(answer) = self.answer.take() {
-            answer.send(restore).ok();
+            answer.send(mode).ok();
         }
         cx.emit(DismissEvent);
     }
@@ -48,11 +48,13 @@ impl Render for RestoreCheckpointModal {
         AlertModal::new("restore-checkpoint-modal")
             .key_context("RestoreCheckpointModal")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.respond(true, cx)))
-            .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.respond(false, cx)))
-            .title("还原文件并重新发送？")
+            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| {
+                this.respond(RewindMode::RestoreFiles, cx)
+            }))
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .title("重新发送时是否还原文件？")
             .child(Label::new(
-                "以下文件将还原到这条消息发送前的内容，之后的修改会丢失。",
+                "若选择还原，以下文件在这条消息发送后的修改会丢失。",
             ))
             .child(
                 v_flex()
@@ -73,12 +75,20 @@ impl Render for RestoreCheckpointModal {
                     .child(
                         Button::new("cancel-restore", "取消")
                             .color(Color::Muted)
-                            .on_click(cx.listener(|this, _, _, cx| this.respond(false, cx))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(
+                        Button::new("send-without-restore", "不还原并发送")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.respond(RewindMode::KeepFiles, cx)
+                            })),
                     )
                     .child(
                         Button::new("confirm-restore", "还原并发送")
                             .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, _, cx| this.respond(true, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.respond(RewindMode::RestoreFiles, cx)
+                            })),
                     ),
             )
     }

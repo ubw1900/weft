@@ -694,6 +694,7 @@ fn eval_delete_function() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: None,
                             end_line: None,
                         },
@@ -753,6 +754,7 @@ fn eval_extract_handle_command_output() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: None,
                             end_line: None,
                         },
@@ -797,6 +799,7 @@ fn eval_translate_doc_comments() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: None,
                             end_line: None,
                         },
@@ -857,6 +860,7 @@ fn eval_use_wasi_sdk_in_compile_parser_to_wasm() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: Some(971),
                             end_line: Some(1050),
                         },
@@ -877,6 +881,7 @@ fn eval_use_wasi_sdk_in_compile_parser_to_wasm() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: Some(1050),
                             end_line: Some(1100),
                         },
@@ -897,6 +902,7 @@ fn eval_use_wasi_sdk_in_compile_parser_to_wasm() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: Some(1100),
                             end_line: Some(1150),
                         },
@@ -1009,6 +1015,7 @@ fn eval_from_pixels_constructor() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: None,
                             end_line: None,
                         },
@@ -1121,6 +1128,7 @@ fn eval_zode() {
                             ReadFileTool::NAME,
                             ReadFileToolInput {
                                 path: "root/eval/react.py".into(),
+                                ranges: None,
                                 start_line: None,
                                 end_line: None,
                             },
@@ -1130,6 +1138,7 @@ fn eval_zode() {
                             ReadFileTool::NAME,
                             ReadFileToolInput {
                                 path: "root/eval/react_test.py".into(),
+                                ranges: None,
                                 start_line: None,
                                 end_line: None,
                             },
@@ -1205,6 +1214,7 @@ fn eval_add_overwrite_test() {
                         ReadFileTool::NAME,
                         ReadFileToolInput {
                             path: input_file_path.into(),
+                            ranges: None,
                             start_line: None,
                             end_line: None,
                         },
@@ -1302,6 +1312,7 @@ fn eval_add_overwrite_test() {
                             ReadFileTool::NAME,
                             ReadFileToolInput {
                                 path: input_file_path.into(),
+                                ranges: None,
                                 start_line: Some(953),
                                 end_line: Some(1010),
                             },
@@ -1325,6 +1336,7 @@ fn eval_add_overwrite_test() {
                             ReadFileTool::NAME,
                             ReadFileToolInput {
                                 path: input_file_path.into(),
+                                ranges: None,
                                 start_line: Some(1012),
                                 end_line: Some(1120),
                             },
@@ -1348,6 +1360,7 @@ fn eval_add_overwrite_test() {
                             ReadFileTool::NAME,
                             ReadFileToolInput {
                                 path: input_file_path.into(),
+                                ranges: None,
                                 start_line: Some(271),
                                 end_line: Some(276),
                             },

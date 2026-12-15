@@ -191,6 +191,7 @@ impl AgentTool for ListDirectoryTool {
                 let output = project.read_with(cx, |project, cx| {
                     project
                         .worktrees(cx)
+                        .filter(|worktree| !event_stream.project_only || worktree.read(cx).is_visible())
                         .filter_map(|worktree| {
                             let worktree = worktree.read(cx);
                             let root_entry = worktree.root_entry()?;
@@ -207,13 +208,18 @@ impl AgentTool for ListDirectoryTool {
                 return Ok(output);
             }
 
+            if event_stream.project_only {
+                project.read_with(cx, |project, cx| {
+                    super::low_cost_code_search_tool::check_project_path(project, &input.path, cx)
+                })?;
+            }
             let fs = project.read_with(cx, |project, _cx| project.fs().clone());
 
             // Fast path: a global skill resource lives outside any worktree, so
             // standard project-path resolution would refuse it. If the path
             // expands and resolves under the global skills tree, list it directly.
             let global_skill_files = cx.update(|cx| GlobalSkillFiles::for_project(&project, cx));
-            if let Some(skill_path) = global_skill_files
+            if !event_stream.project_only && let Some(skill_path) = global_skill_files
                 .resolve(Path::new(&input.path), cx)
                 .await
             {
@@ -292,6 +298,9 @@ impl AgentTool for ListDirectoryTool {
                 .map_err(|e| e.to_string())?;
 
             if let Some(canonical_target) = &symlink_canonical_target {
+                if event_stream.project_only {
+                    return Err("代码检索不可列出指向项目外的目录".into());
+                }
                 let authorize = cx.update(|cx| {
                     authorize_symlink_access(
                         Self::NAME,

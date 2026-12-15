@@ -3,7 +3,8 @@
 
 use std::{
     borrow::Cow,
-    path::PathBuf,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
     sync::{
         LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -15,7 +16,7 @@ use regex::Regex;
 
 use crate::{
     Chunk, Error, Result, StaticEmbedder,
-    chunk::{MatchRole, chunk_source_with_tree, match_role},
+    chunk::{MatchRole, ReadIntent, ReadScopes, chunk_source_with_tree, match_role, read_scopes},
     index::{
         Bm25Index, IndexedDefinition, IndexedFile, SymbolIndex, chunk_document, extract_definitions,
     },
@@ -39,7 +40,14 @@ const CONTEXT_RADIUS: usize = 16;
 const CONTEXT_LINES: usize = 2 * CONTEXT_RADIUS + 1;
 const RETRIEVAL_WEIGHT: f32 = 5.6;
 
-pub struct MatchedFile {
+pub enum MatchSource<'a> {
+    Text(&'a str),
+    /// The search backend supplies its own decoder when it cannot keep the source.
+    Reload(fn(&Path) -> std::io::Result<String>),
+}
+
+pub struct MatchedFile<'a> {
+    pub source: MatchSource<'a>,
     /// Embedded along with the code.
     pub relative_path: String,
     pub absolute_path: PathBuf,
@@ -49,9 +57,100 @@ pub struct MatchedFile {
     pub spans: Vec<Option<(usize, usize)>>,
 }
 
+impl MatchedFile<'_> {
+    fn read_source(&self) -> Result<Cow<'_, str>> {
+        let source = match &self.source {
+            MatchSource::Text(text) => Cow::Borrowed(*text),
+            MatchSource::Reload(read) => Cow::Owned(
+                read(&self.absolute_path).map_err(|error| Error::io(&self.absolute_path, error))?,
+            ),
+        };
+        if source.contains("\r\n") {
+            return Ok(Cow::Owned(source.replace("\r\n", "\n")));
+        }
+        Ok(source)
+    }
+
+    /// Matches with syntax-based, 1-based inclusive read bounds, without loading the model.
+    pub fn snippet_ranges(&self, query: &str) -> Result<Vec<(usize, ReadRange)>> {
+        let intent = Intent::new(&ranking_query(query));
+        let source = self.read_source()?;
+        let source_lines = source.lines().collect::<Vec<_>>();
+        let mut ranges = Vec::with_capacity(self.lines.len());
+        for (matched, _) in candidates(self, &source, &source_lines, &intent) {
+            for (line, choice) in &matched.read_ranges {
+                if let Some(range) = read_range(choice, &intent, None)? {
+                    ranges.push((*line, range));
+                }
+            }
+        }
+        Ok(ranges)
+    }
+}
+
+/// Complete for the requested scope (including a requested signature), or a local excerpt.
+/// A raw search chunk has neither and carries no recommendation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadRange {
+    Complete(RangeInclusive<usize>),
+    Local(RangeInclusive<usize>),
+}
+
+impl ReadRange {
+    pub fn bounds(&self) -> &RangeInclusive<usize> {
+        match self {
+            Self::Complete(range) | Self::Local(range) => range,
+        }
+    }
+}
+
+enum ReadChoice {
+    Fixed(ReadRange),
+    Compare(Vec<ReadCandidate>),
+}
+
+struct ReadCandidate {
+    range: ReadRange,
+    evidence: String,
+}
+
+fn read_range(
+    choice: &ReadChoice,
+    intent: &Intent,
+    model: Option<(&StaticEmbedder, &[f32])>,
+) -> Result<Option<ReadRange>> {
+    let candidates = match choice {
+        ReadChoice::Fixed(range) => return Ok(Some(range.clone())),
+        ReadChoice::Compare(candidates) => candidates,
+    };
+    let mut selected = None;
+    let mut best = f32::NEG_INFINITY;
+    for candidate in candidates {
+        let coverage = intent.term_mask(&candidate.evidence).count_ones();
+        let mut score = 0.05 * coverage as f32;
+        if let Some((embedder, query)) = model {
+            // Charge by doubling rather than line count so size only breaks close semantic scores.
+            let bounds = candidate.range.bounds();
+            let length = bounds.end() - bounds.start() + 1;
+            score +=
+                similarity(embedder, query, &candidate.evidence)? - 0.01 * (length as f32).log2();
+        }
+        if score > best {
+            best = score;
+            selected = Some(candidate.range.clone());
+        }
+    }
+    Ok(selected)
+}
+
 pub struct RankedChunk {
     /// Position in the ranked slice of files.
     pub file: usize,
+    /// 1-based inclusive bounds of the ranked snippet, not necessarily a whole function.
+    pub start_line: usize,
+    pub end_line: usize,
+    /// Suggested 1-based inclusive syntax bounds. A search chunk alone is not a read scope.
+    pub read_range: Option<ReadRange>,
     /// The best matching line for the query's intent, the first one on ties.
     pub line: usize,
     /// All of the chunk's matching lines in ascending order, `line` among them.
@@ -60,8 +159,9 @@ pub struct RankedChunk {
 }
 
 pub struct RankedChunks {
-    /// Descending score across all files, preserving the previous stage's order on ties.
+    /// Requested page in descending score order across all files.
     pub chunks: Vec<RankedChunk>,
+    pub has_more: bool,
     /// Matching chunks before the ones far less relevant than the best were dropped.
     pub total: usize,
 }
@@ -72,6 +172,7 @@ struct ChunkMatches {
     closest: usize,
     /// 1-based, in ascending order.
     lines: Vec<usize>,
+    read_ranges: Vec<(usize, ReadChoice)>,
     preferred: Vec<usize>,
     role: MatchRole,
     inline_test: bool,
@@ -124,6 +225,7 @@ struct LineContext {
     on_header: bool,
     scope_rows: std::ops::Range<usize>,
     branch: Option<std::ops::Range<usize>>,
+    condition_hits: u32,
     test: Option<(usize, usize)>,
 }
 
@@ -169,6 +271,7 @@ struct MethodChoice {
 
 struct ScoredChunk {
     lines: Vec<usize>,
+    read_ranges: Vec<(usize, ReadChoice)>,
     methods: Vec<MethodChoice>,
     role: MatchRole,
     inline_test: bool,
@@ -256,6 +359,10 @@ struct Intent {
     calls: bool,
     code: bool,
     tests: bool,
+    whole_scope: bool,
+    local_scope: bool,
+    signature_only: bool,
+    read: ReadIntent,
 }
 
 impl Intent {
@@ -287,6 +394,7 @@ impl Intent {
         let tests = terms
             .iter()
             .any(|word| matches!(word.as_str(), "test" | "tests"));
+        let conditional = terms.iter().any(|word| matches!(word.as_str(), "when" | "if"));
         terms.retain(|word| {
             !boost::STOPWORDS.contains(&word.as_str())
                 && !matches!(word.as_str(), "find" | "that" | "show" | "locate" | "this")
@@ -301,6 +409,60 @@ impl Intent {
             || mentions(&["delegate", "delegates", "delegation"])
             || mentions(&["assertion", "assertions", "assert"])
             || mentions(&["verifies", "check", "verify", "checks"]);
+        let control_flow = terms
+            .windows(2)
+            .any(|pair| pair[0] == "control" && pair[1] == "flow");
+        let whole_scope = definition
+            || tests
+            || control_flow
+            || mentions(&[
+                "declaration",
+                "implementation",
+                "overview",
+                "workflow",
+                "example",
+                "examples",
+            ]);
+        let local_scope = mentions(&[
+            "usage", "uses", "invocation", "caller", "called", "callsite", "branch", "condition",
+            "validation", "validate", "initialization", "initialize", "retry", "retries", "retried",
+            "error", "errors", "exception",
+        ]);
+        let multiple_branches = mentions(&["else", "otherwise", "both", "branches"]);
+        let wants_condition = code
+            && !whole_scope
+            && (conditional || mentions(&["condition", "conditions", "branch"]))
+            && !multiple_branches;
+        let read = ReadIntent {
+            condition: wants_condition,
+            branches: code
+                && (control_flow
+                    || multiple_branches
+                    || mentions(&["fallback", "alternatives", "elif"])),
+            guards: code
+                && (wants_condition
+                    || control_flow
+                    || mentions(&["guard", "guards", "precondition", "early"])
+                    || mentions(&["validation", "validate", "invalid"])
+                    || mentions(&["break", "continue", "skip"])),
+            handlers: code
+                && (control_flow
+                    || mentions(&["try", "catch", "except", "finally"])
+                    || mentions(&["exception", "exceptions", "handler", "handlers"])
+                    || mentions(&["throw", "throws", "rethrow", "raise", "error", "errors"])
+                    || mentions(&["failure", "fails", "retry", "retries", "retried"])
+                    || mentions(&["cleanup", "release", "rollback"])),
+        };
+        let signature_only = !usage
+            && !tests
+            && !local_scope
+            && !conditional
+            && (mentions(&["signature", "signatures", "parameters"])
+                || terms.windows(2).any(|pair| pair[0] == "return" && pair[1] == "type"))
+            && !mentions(&[
+                "implementation", "implemented", "body", "behavior", "workflow", "flow",
+                "overview", "verification", "signing", "full", "entire",
+            ]);
         let mut by_initial = [0; 128];
         for (position, term) in terms.iter().take(u64::BITS as usize).enumerate() {
             by_initial[term.as_bytes()[0] as usize] |= 1 << position;
@@ -313,7 +475,93 @@ impl Intent {
             calls,
             code,
             tests,
+            whole_scope,
+            local_scope,
+            signature_only,
+            read,
         }
+    }
+
+    fn read_choice(
+        &self,
+        line: usize,
+        role: MatchRole,
+        test: Option<(usize, usize)>,
+        scopes: ReadScopes,
+        source_lines: &[&str],
+    ) -> Option<ReadChoice> {
+        if scopes.incomplete {
+            return None;
+        }
+        if let Some((first, last)) = test {
+            return Some(ReadChoice::Fixed(ReadRange::Complete(first..=last)));
+        }
+        let declaration = matches!(
+            role,
+            MatchRole::Definition | MatchRole::PartialDefinition | MatchRole::Implementation
+        );
+        if let Some(range) = scopes.related
+            && (scopes.enclosing.is_none() || (!self.whole_scope && !declaration))
+        {
+            return Some(ReadChoice::Fixed(ReadRange::Complete(range)));
+        }
+        let mut blocks = scopes.blocks;
+        if let Some(range) = &scopes.enclosing {
+            if self.signature_only
+                && let Some(body) = scopes.signature_end
+                && let Some(prefix) = source_lines
+                    .get(body.row)
+                    .and_then(|text| text.get(..body.column))
+            {
+                // Python bodies start at the first statement; braces may also open on their own line.
+                let last = body.row + usize::from(!prefix.trim().is_empty());
+                if line <= last && last < *range.end() {
+                    return Some(ReadChoice::Fixed(ReadRange::Complete(
+                        *range.start()..=last,
+                    )));
+                }
+            }
+            if blocks.is_empty() || self.whole_scope || declaration {
+                return Some(ReadChoice::Fixed(ReadRange::Complete(range.clone())));
+            }
+            let local = self.local_scope
+                || (self.calls && matches!(role, MatchRole::Call | MatchRole::PartialCall));
+            // On a tie prefer the enclosing definition unless the query targets local behavior.
+            if !local && blocks.last() != Some(range) {
+                blocks.insert(0, range.clone());
+            }
+        }
+        let classify = |range| {
+            if scopes.enclosing.as_ref() == Some(&range) {
+                ReadRange::Complete(range)
+            } else {
+                ReadRange::Local(range)
+            }
+        };
+        if blocks.len() <= 1 {
+            return blocks.pop().map(classify).map(ReadChoice::Fixed);
+        }
+
+        // Store two opening lines and up to three lines around the hit, not a copy of
+        // every nested body. Give each line its own budget so a long signature cannot hide the hit.
+        let mut alternatives = Vec::with_capacity(blocks.len());
+        for range in blocks {
+            let start = range.start() - 1;
+            let header_end = (start + 2).min(line - 1);
+            let nearby = line.saturating_sub(2).max(header_end)..(*range.end()).min(line + 1);
+            let mut evidence = String::new();
+            for row in (start..header_end).chain(nearby) {
+                let text = source_lines.get(row)?.trim();
+                let end = text.floor_char_boundary(DESIRED_CHUNK_BYTES / 5 - 1);
+                evidence.push_str(&text[..end]);
+                evidence.push('\n');
+            }
+            alternatives.push(ReadCandidate {
+                range: classify(range),
+                evidence,
+            });
+        }
+        Some(ReadChoice::Compare(alternatives))
     }
 
     fn coverage(&self, text: &str) -> usize {
@@ -476,7 +724,8 @@ fn ranking_query(query: &str) -> Cow<'_, str> {
 pub fn rank_chunks(
     embedder: &StaticEmbedder,
     query: &str,
-    files: &[MatchedFile],
+    files: &[MatchedFile<'_>],
+    page: std::ops::Range<usize>,
     cancelled: &AtomicBool,
 ) -> Result<RankedChunks> {
     let positive = ranking_query(query);
@@ -507,7 +756,7 @@ pub fn rank_chunks(
     }
     let symbols = SymbolIndex::from_files(&mut indexed);
     let bm25 = Bm25Index::from_files(&mut indexed);
-    let chunks = indexed
+    let source_chunks = indexed
         .into_iter()
         .flat_map(|file| file.chunks)
         .collect::<Vec<_>>();
@@ -532,7 +781,7 @@ pub fn rank_chunks(
         NATURAL_LANGUAGE_SEMANTIC_WEIGHT
     };
     let mut scores = rrf::fuse(&semantic, &lexical, semantic_weight);
-    boost::apply(&mut scores, &chunks, &symbols, &bm25, query);
+    boost::apply(&mut scores, &source_chunks, &symbols, &bm25, query);
 
     let best = scores.values().copied().fold(0.0_f32, f32::max);
     for (index, (_, matched)) in origins.iter().enumerate() {
@@ -557,7 +806,10 @@ pub fn rank_chunks(
         .filter(|chunk| scores[chunk] >= threshold)
         .map(|chunk| {
             let score = scores[&chunk]
-                * path_penalty(&chunks[chunk].file_path, origins[chunk].1.inline_test);
+                * path_penalty(
+                    &source_chunks[chunk].file_path,
+                    origins[chunk].1.inline_test,
+                );
             (chunk, score)
         })
         .collect::<Vec<_>>();
@@ -678,24 +930,43 @@ pub fn rank_chunks(
             *score = floor + (ceiling - floor) * ((*score - best) / RETRIEVAL_WEIGHT).exp();
         }
     }
-    // Encode competing methods only after ranking; most high-frequency matches
-    // never contribute a display line to the refined results.
-    let mut chunks = Vec::with_capacity(ranked.len());
-    for (rank, (index, score)) in ranked.into_iter().enumerate() {
+    // Keep global ranks for representative selection, but encode competing methods and
+    // read ranges only for the requested page, after all retrieval scores are final.
+    let has_more = ranked.len() > page.end;
+    let mut chunks = Vec::new();
+    for (rank, (index, score)) in ranked.into_iter().enumerate().take(page.end).skip(page.start) {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
         let (file, matched) = &mut origins[index];
-        let line = if rank < REFERENCE_DEPTH && !cancelled.load(Ordering::Relaxed) {
+        let line = if rank < REFERENCE_DEPTH {
             matched.select_line(embedder, &query_vector)?
         } else {
             matched.display_line
         };
+        let source = &source_chunks[index];
         chunks.push(RankedChunk {
             file: *file,
+            start_line: source.start_line,
+            end_line: source.end_line,
+            read_range: match matched
+                .read_ranges
+                .iter()
+                .find(|(number, _)| *number == line)
+            {
+                Some((_, choice)) => read_range(choice, &intent, Some((embedder, &query_vector)))?,
+                None => None,
+            },
             line,
             lines: std::mem::take(&mut matched.lines),
             score,
         });
     }
-    Ok(RankedChunks { chunks, total })
+    Ok(RankedChunks {
+        chunks,
+        has_more,
+        total,
+    })
 }
 
 fn similarity(embedder: &StaticEmbedder, query: &[f32], text: &str) -> Result<f32> {
@@ -708,25 +979,18 @@ fn index_matches(
     embedder: &StaticEmbedder,
     query_vector: &[f32],
     position: usize,
-    file: &MatchedFile,
+    file: &MatchedFile<'_>,
     intent: &Intent,
     cancelled: &AtomicBool,
 ) -> Result<(IndexedFile, Vec<(ScoredChunk, f32)>)> {
     // Files of different project roots can share a relative path, and scoring groups chunks by path.
     let path = format!("{position}/{}", file.relative_path);
     let mut indexed = IndexedFile {
-        path: path.clone(),
         chunks: Vec::new(),
         definitions: Vec::new(),
         lexical_documents: Vec::new(),
     };
-    let bytes = std::fs::read(&file.absolute_path)
-        .map_err(|error| Error::io(&file.absolute_path, error))?;
-    let mut source = String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-    if source.contains("\r\n") {
-        source = source.replace("\r\n", "\n");
-    }
+    let source = file.read_source()?;
     let source_lines = source.lines().collect::<Vec<_>>();
     let similarity = |text: &str| similarity(embedder, query_vector, text);
     let mut matches = Vec::new();
@@ -763,9 +1027,9 @@ fn index_matches(
         let repeated = identical && matched.role == MatchRole::Call;
         let select_line = rerank && matched.choices().len() > 1;
         let mut display_line = matched.closest;
-        let mut display_best = (0, 0, f32::NEG_INFINITY);
+        let mut display_best = ((0, 0), 0, f32::NEG_INFINITY);
         let mut refined_line = matched.closest;
-        let mut refined_best = (0, 0, f32::NEG_INFINITY);
+        let mut refined_best = ((0, 0), 0, f32::NEG_INFINITY);
         let mut line_leader = UniqueLeader::default();
         let mut neighborhood = Neighborhood::default();
         let mut focus_terms = 0;
@@ -880,6 +1144,13 @@ fn index_matches(
                 0
             };
             if select_line {
+                // For identical calls, a matching guard is stronger evidence than nearby statements.
+                let condition_hits = if identical {
+                    context.map_or(0, |context| context.condition_hits)
+                } else {
+                    0
+                };
+                let branch_hits = (condition_hits, branch_hits);
                 let owner_hits = owner
                     .filter(|_| identical)
                     .map_or(0, |name| intent.coverage(name));
@@ -965,6 +1236,7 @@ fn index_matches(
         }
         let evidence = ScoredChunk {
             lines: matched.lines,
+            read_ranges: matched.read_ranges,
             methods,
             role: matched.role,
             inline_test: matched.inline_test,
@@ -1041,7 +1313,7 @@ fn line_context(lines: &[&str], start_line: usize, matches: &[usize], number: us
 
 /// The code around a file's matches, each with its matching lines.
 fn candidates(
-    file: &MatchedFile,
+    file: &MatchedFile<'_>,
     source: &str,
     source_lines: &[&str],
     intent: &Intent,
@@ -1088,6 +1360,8 @@ fn candidates(
             }
             covered[first..end].fill(true);
             let lines = file.lines[first..end].to_vec();
+            // The final representative can change during reranking, after the tree is dropped.
+            let mut read_ranges = Vec::new();
             let mut preferred = Vec::new();
             let mut best = MatchRole::Code;
             let mut inline_test = false;
@@ -1153,6 +1427,44 @@ fn candidates(
                     let test = scope
                         .filter(|_| intent.tests)
                         .and_then(|scope| crate::chunk::test_scope(scope, source));
+                    let mut condition_hits = 0;
+                    if let Some(text) = source_lines.get(line - 1) {
+                        let indent = text.len() - text.trim_start().len();
+                        let column = span.map_or(indent, |(start, _)| start.max(indent));
+                        let mut scopes = read_scopes(
+                            tree,
+                            source,
+                            tree_sitter::Point::new(line - 1, column),
+                            ReadIntent {
+                                condition: intent.read.condition && role == MatchRole::Call,
+                                ..intent.read
+                            },
+                            |condition| intent.term_mask(condition) != 0,
+                        );
+                        if let Some((condition, range)) = scopes.condition.take()
+                            && let Some(condition) = source.get(condition)
+                        {
+                            condition_hits = (intent.term_mask(condition)
+                                & !intent.term_mask(text))
+                            .count_ones();
+                            // Never widen a smaller local scope just to include its guard.
+                            let smallest = scopes.blocks.first().or(scopes.enclosing.as_ref());
+                            if condition_hits > 0
+                                && smallest.is_some_and(|outer| {
+                                    outer.contains(range.start()) && outer.contains(range.end())
+                                })
+                            {
+                                scopes.blocks.clear();
+                                scopes.blocks.push(range);
+                                scopes.enclosing = None;
+                            }
+                        }
+                        if let Some(choice) =
+                            intent.read_choice(line, role, test, scopes, source_lines)
+                        {
+                            read_ranges.push((line, choice));
+                        }
+                    }
                     if branch.is_some()
                         || test.is_some()
                         || role != MatchRole::Code
@@ -1167,6 +1479,7 @@ fn candidates(
                                 scope.start_position().row..scope.end_position().row + 1
                             }),
                             branch,
+                            condition_hits,
                             test,
                         });
                     }
@@ -1192,21 +1505,23 @@ fn candidates(
             }
             // A shared method cannot distinguish lines. Comparing only complete
             // groups also avoids penalizing a line whose scope was not recognized.
-            let methods =
-                if intent.terms.len() > 1 && scopes.windows(2).any(|pair| pair[0] != pair[1]) {
-                    scopes
-                        .iter()
-                        .map(|scope| scope.and_then(MethodContext::from_scope))
-                        .collect::<Option<Vec<_>>>()
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+            let methods = if intent.terms.len() > 1
+                && scopes.windows(2).any(|pair| pair[0] != pair[1])
+            {
+                scopes
+                    .iter()
+                    .map(|scope| scope.and_then(MethodContext::from_scope))
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             output.push((
                 ChunkMatches {
                     methods,
                     closest: preferred.first().copied().unwrap_or(file.lines[first]),
                     lines,
+                    read_ranges,
                     preferred,
                     role: best,
                     inline_test,
@@ -1241,6 +1556,7 @@ fn candidates(
                 ChunkMatches {
                     closest: line,
                     lines: vec![line],
+                    read_ranges: Vec::new(),
                     preferred: Vec::new(),
                     methods: Vec::new(),
                     role: MatchRole::Code,
@@ -1269,6 +1585,7 @@ mod representative_tests {
     fn matching_chunk(path: &str, source: &str, pattern: &str, query: &str) -> ChunkMatches {
         let source_lines = source.lines().collect::<Vec<_>>();
         let file = MatchedFile {
+            source: MatchSource::Text(source),
             relative_path: path.into(),
             absolute_path: path.into(),
             spans: source_lines

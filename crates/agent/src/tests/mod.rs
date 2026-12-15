@@ -6279,7 +6279,7 @@ async fn test_spawn_agent_tool_rejects_agent_type_when_resuming(cx: &mut TestApp
                     label: "task".to_string(),
                     message: "prompt".to_string(),
                     session_id: Some(acp_v2::SessionId::new("subagent-id")),
-                    agent_type: Some("search".to_string()),
+                    agent_type: Some("scout".to_string()),
                     model: None,
                 }),
                 event_stream,

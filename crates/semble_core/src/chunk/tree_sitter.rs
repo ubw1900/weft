@@ -1,5 +1,11 @@
 //! Recursive Tree-sitter boundary selection and public chunk construction.
 
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, Mutex},
+};
+
+use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Point, Tree};
 
 use crate::{language::parser_for, types::Chunk};
@@ -8,6 +14,84 @@ use super::{ChunkBoundary, boundary::merge_adjacent, line_boundaries};
 
 const MAX_DEPTH: usize = 500;
 const MIN_CHUNK_BYTES: usize = 50;
+const MAX_ENCLOSING_LINES: usize = 200;
+const MAX_CACHED_FILES: usize = 128;
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+struct CachedSyntax {
+    digest: [u8; 32],
+    language: Option<String>,
+    desired: usize,
+    tree: Option<Tree>,
+    boundaries: Arc<[ChunkBoundary]>,
+    weight: usize,
+}
+
+fn syntax_for(
+    source: &str,
+    language: Option<&str>,
+    desired: usize,
+) -> (Option<Tree>, Arc<[ChunkBoundary]>) {
+    static CACHE: Mutex<VecDeque<CachedSyntax>> = Mutex::new(VecDeque::new());
+    let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    let matches = |entry: &CachedSyntax| {
+        entry.digest == digest && entry.language.as_deref() == language && entry.desired == desired
+    };
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = cache.iter().position(matches)
+            && let Some(entry) = cache.remove(index)
+        {
+            // Each worker needs its own shallow Tree copy, not a shared tree handle.
+            let result = (entry.tree.clone(), entry.boundaries.clone());
+            cache.push_front(entry);
+            return result;
+        }
+    }
+
+    let tree = language
+        .and_then(parser_for)
+        .and_then(|mut parser| parser.parse(source, None));
+    let boundaries: Arc<[ChunkBoundary]> = tree
+        .as_ref()
+        .map(|tree| {
+            merge_adjacent(split_node(tree.root_node(), desired, 0), desired, |node| {
+                node.end - node.start
+            })
+        })
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(|| line_boundaries(source, desired))
+        .into();
+
+    // Tree-sitter exposes node counts, not allocation sizes, so the byte limit is an estimate.
+    let nodes = tree
+        .as_ref()
+        .map_or(0, |tree| tree.root_node().descendant_count());
+    let weight = source.len() + nodes * 128 + std::mem::size_of_val(boundaries.as_ref());
+    if weight <= MAX_CACHE_BYTES {
+        // Drop evicted trees after releasing the lock.
+        let mut evicted = Vec::new();
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        // Another worker may have parsed identical content while the lock was released.
+        if !cache.iter().any(matches) {
+            let mut used = cache.iter().map(|entry| entry.weight).sum::<usize>();
+            while cache.len() >= MAX_CACHED_FILES || used + weight > MAX_CACHE_BYTES {
+                let Some(oldest) = cache.pop_back() else { break };
+                used -= oldest.weight;
+                evicted.push(oldest);
+            }
+            cache.push_front(CachedSyntax {
+                digest,
+                language: language.map(str::to_owned),
+                desired,
+                tree: tree.clone(),
+                boundaries: boundaries.clone(),
+                weight,
+            });
+        }
+    }
+    (tree, boundaries)
+}
 
 pub fn chunk_source(
     source: &str,
@@ -27,22 +111,11 @@ pub(crate) fn chunk_source_with_tree(
     if source.trim().is_empty() {
         return (Vec::new(), None);
     }
-    let tree = language
-        .and_then(parser_for)
-        .and_then(|mut parser| parser.parse(source, None));
-    let boundaries = tree
-        .as_ref()
-        .map(|tree| {
-            merge_adjacent(split_node(tree.root_node(), desired, 0), desired, |node| {
-                node.end - node.start
-            })
-        })
-        .filter(|items| !items.is_empty())
-        .unwrap_or_else(|| line_boundaries(source, desired));
+    let (tree, boundaries) = syntax_for(source, language, desired);
     let mut previous_start = 0;
     let mut start_line = 1;
     let chunks = boundaries
-        .into_iter()
+        .iter()
         .filter_map(|boundary| {
             let content = source.get(boundary.start..boundary.end)?.to_owned();
             start_line += source
@@ -149,29 +222,9 @@ pub(crate) fn match_role<'tree>(
             return (MatchRole::String, None);
         }
         let name = match scope.kind() {
-            "variable_declarator" | "assignment_expression" => {
-                let Some(mut value) = scope
-                    .child_by_field_name("value")
-                    .or_else(|| scope.child_by_field_name("right"))
-                else {
-                    continue;
-                };
-                while matches!(
-                    value.kind(),
-                    "as_expression" | "parenthesized_expression" | "satisfies_expression"
-                ) {
-                    let Some(inner) = value.named_child(0) else {
-                        break;
-                    };
-                    value = inner;
-                }
-                if !matches!(value.kind(), "arrow_function" | "function_expression") {
-                    continue;
-                }
-                scope
-                    .child_by_field_name("name")
-                    .or_else(|| scope.child_by_field_name("left"))
-            }
+            "variable_declarator" | "assignment_expression" if assigns_function(scope) => scope
+                .child_by_field_name("name")
+                .or_else(|| scope.child_by_field_name("left")),
             // Rust macro bodies are token trees, not parsed declarations.
             "token_tree" if !partial => node.filter(|hit| {
                 hit.parent() == Some(scope)
@@ -276,17 +329,484 @@ pub(crate) fn test_scope(scope: Node<'_>, source: &str) -> Option<(usize, usize)
     function
 }
 
+fn assigns_function(scope: Node<'_>) -> bool {
+    let Some(mut value) = scope
+        .child_by_field_name("value")
+        .or_else(|| scope.child_by_field_name("right"))
+    else {
+        return false;
+    };
+    while matches!(
+        value.kind(),
+        "as_expression" | "parenthesized_expression" | "satisfies_expression"
+    ) {
+        let Some(inner) = value.named_child(0) else {
+            break;
+        };
+        value = inner;
+    }
+    matches!(value.kind(), "arrow_function" | "function_expression")
+}
+
+fn is_function(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "function_definition"
+            | "function_declaration"
+            | "method_definition"
+            | "method_declaration"
+            | "generator_function_declaration"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadIntent {
+    pub condition: bool,
+    pub branches: bool,
+    pub guards: bool,
+    pub handlers: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ReadScopes {
+    pub incomplete: bool,
+    pub enclosing: Option<std::ops::RangeInclusive<usize>>,
+    pub signature_end: Option<Point>,
+    pub blocks: Vec<std::ops::RangeInclusive<usize>>,
+    pub related: Option<std::ops::RangeInclusive<usize>>,
+    pub condition: Option<(std::ops::Range<usize>, std::ops::RangeInclusive<usize>)>,
+}
+
+fn previous_code(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+        .find(|sibling| !sibling.is_extra() || sibling.has_error())
+}
+
+fn guarded_arms(arm: Node<'_>, source: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    let pattern = arm.child_by_field_name("pattern")?;
+    let base = source.get(pattern.child(0)?.byte_range())?;
+    let same_pattern = |sibling: Node<'_>| {
+        if sibling.kind() != "match_arm" || sibling.has_error() {
+            return None;
+        }
+        let pattern = sibling.child_by_field_name("pattern")?;
+        (source.get(pattern.child(0)?.byte_range())? == base)
+            .then(|| pattern.child_by_field_name("condition").is_some())
+    };
+    let mut first = arm;
+    while let Some(previous) = previous_code(first)
+        && same_pattern(previous) == Some(true)
+    {
+        first = previous;
+        if arm.end_position().row >= first.start_position().row + MAX_ENCLOSING_LINES {
+            break;
+        }
+    }
+    // The first unguarded arm ends the alternatives for this pattern.
+    let mut last = arm;
+    if pattern.child_by_field_name("condition").is_some() {
+        for next in std::iter::successors(arm.next_named_sibling(), Node::next_named_sibling)
+            .filter(|node| !node.is_extra() || node.has_error())
+        {
+            let Some(guarded) = same_pattern(next) else {
+                break;
+            };
+            last = next;
+            if !guarded
+                || last.end_position().row >= first.start_position().row + MAX_ENCLOSING_LINES
+            {
+                break;
+            }
+        }
+    }
+    (first != last).then(|| {
+        let end = last.end_position();
+        first.start_position().row + 1..=end.row + usize::from(end.column != 0)
+    })
+}
+
+fn alternative(branch: Node<'_>) -> Option<Node<'_>> {
+    branch.child_by_field_name("alternative").or_else(|| {
+        // Kotlin leaves the else keyword and its body unlabelled.
+        if branch.kind() != "if_expression" {
+            return None;
+        }
+        let mut cursor = branch.walk();
+        branch
+            .children(&mut cursor)
+            .find(|child| child.kind() == "else")
+    })
+}
+
+fn is_branch_root(node: Node<'_>, point: Point, intent: ReadIntent) -> bool {
+    if !(intent.branches || intent.guards)
+        || !matches!(node.kind(), "if_expression" | "if_statement")
+    {
+        return false;
+    }
+    let Some(otherwise) = alternative(node) else {
+        return false;
+    };
+    if !intent.branches && point < otherwise.start_position() {
+        return false;
+    }
+    // `else if` can be wrapped in an else_clause or be the direct alternative.
+    !node.parent().is_some_and(|parent| {
+        parent.kind() == "else_clause"
+            || parent.child_by_field_name("alternative") == Some(node)
+            || node
+                .prev_sibling()
+                .is_some_and(|previous| previous.kind() == "else")
+    })
+}
+
+fn is_try(node: Node<'_>) -> bool {
+    match node.kind() {
+        "try_statement" | "try_with_resources_statement" => true,
+        // Kotlin's try expression has handlers, Rust's postfix `?` does not.
+        "try_expression" => node.child(0).is_some_and(|child| child.kind() == "try"),
+        _ => false,
+    }
+}
+
+fn is_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block" | "statement_block" | "statement_list" | "compound_statement"
+    )
+}
+
+fn is_statement(node: Node<'_>) -> bool {
+    !node.is_extra()
+        && node.parent().is_some_and(|parent| {
+            is_block(parent.kind()) || matches!(parent.kind(), "program" | "module" | "source_file")
+        })
+}
+
+fn exit_condition(guard: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(guard.kind(), "if_expression" | "if_statement") || alternative(guard).is_some() {
+        return None;
+    }
+    let condition = guard.child_by_field_name("condition")?;
+    let mut exit = guard
+        .child_by_field_name("consequence")
+        .or_else(|| condition.next_named_sibling())?;
+    while is_block(exit.kind()) || exit.kind() == "expression_statement" {
+        let last = exit.named_child_count().checked_sub(1)?;
+        exit = exit.named_child(u32::try_from(last).ok()?)?;
+        if exit.is_extra() {
+            exit = previous_code(exit)?;
+        }
+    }
+    matches!(
+        exit.kind(),
+        "return_expression"
+            | "return_statement"
+            | "throw_statement"
+            | "throw_expression"
+            | "raise_statement"
+            | "break_statement"
+            | "break_expression"
+            | "continue_statement"
+            | "continue_expression"
+    )
+    .then_some(condition)
+}
+
+fn initializer(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let (name, value) = match node.kind() {
+        "let_declaration" if node.child_by_field_name("alternative").is_none() => (
+            node.child_by_field_name("pattern")?,
+            node.child_by_field_name("value")?,
+        ),
+        "lexical_declaration"
+        | "variable_declaration"
+        | "local_variable_declaration"
+        | "declaration" => {
+            let mut cursor = node.walk();
+            let mut bindings = node
+                .named_children(&mut cursor)
+                .filter(|child| matches!(child.kind(), "variable_declarator" | "init_declarator"));
+            let binding = bindings.next()?;
+            if bindings.next().is_some() {
+                return None;
+            }
+            let name = binding
+                .child_by_field_name("name")
+                .or_else(|| binding.child_by_field_name("declarator"))?;
+            (name, binding.child_by_field_name("value")?)
+        }
+        "assignment" => (
+            node.child_by_field_name("left")?,
+            node.child_by_field_name("right")?,
+        ),
+        "short_var_declaration" => {
+            let left = node.child_by_field_name("left")?;
+            if left.named_child_count() != 1 {
+                return None;
+            }
+            (left.named_child(0)?, node.child_by_field_name("right")?)
+        }
+        "property_declaration" => {
+            let mut cursor = node.walk();
+            let binding = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "variable_declaration")?;
+            (binding.named_child(0)?, binding.next_named_sibling()?)
+        }
+        _ => return None,
+    };
+    (name.kind() == "identifier").then_some((name, value))
+}
+
+fn references<'a>(node: Node<'_>, source: &'a str) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    let mut cursor = node.walk();
+    // Bound work per hit even for generated one-line expressions.
+    for _ in 0..128 {
+        let current = cursor.node();
+        let kind = current.kind();
+        if matches!(kind, "identifier" | "shorthand_property_identifier")
+            && !matches!(
+                cursor.field_name(),
+                Some("function" | "property" | "field" | "name" | "pattern")
+            )
+            && let Some(name) = source.get(current.byte_range())
+        {
+            names.insert(name);
+        }
+        if !current.is_extra()
+            && !is_function(kind)
+            && !matches!(
+                kind,
+                "arrow_function"
+                    | "closure_expression"
+                    | "lambda"
+                    | "lambda_literal"
+                    | "function_expression"
+            )
+            && cursor.goto_first_child()
+        {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return names;
+            }
+        }
+    }
+    names
+}
+
+fn guarded_start(
+    statement: Node<'_>,
+    source: &str,
+    relevant: &impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let mut start = None;
+    let mut names = None;
+    let mut bindings = 0;
+    let mut current = statement;
+    while let Some(previous) = previous_code(current) {
+        if previous.has_error() {
+            break;
+        }
+        let node = if previous.kind() == "expression_statement" {
+            previous.named_child(0)?
+        } else {
+            previous
+        };
+        if let Some(condition) = exit_condition(node) {
+            if !relevant(source.get(condition.byte_range())?)
+                && names
+                    .get_or_insert_with(|| references(statement, source))
+                    .is_disjoint(&references(condition, source))
+            {
+                break;
+            }
+            start = Some(previous.start_position().row + 1);
+            if statement.end_position().row >= previous.start_position().row + MAX_ENCLOSING_LINES {
+                break;
+            }
+        } else if bindings < 2
+            && let Some((name, value)) = initializer(node)
+        {
+            // Follow only a simple local binding actually consumed by the following statement.
+            let names = names.get_or_insert_with(|| references(statement, source));
+            if !names.remove(source.get(name.byte_range())?) {
+                break;
+            }
+            names.extend(references(value, source));
+            bindings += 1;
+        } else {
+            break;
+        }
+        current = previous;
+    }
+    start
+}
+
+pub(crate) fn read_scopes(
+    tree: &Tree,
+    source: &str,
+    point: Point,
+    intent: ReadIntent,
+    relevant_guard: impl Fn(&str) -> bool,
+) -> ReadScopes {
+    let row = point.row;
+    let node = tree
+        .root_node()
+        .named_descendant_for_point_range(point, point);
+    let mut scopes = ReadScopes::default();
+    let mut found_chain = false;
+    let mut found_handler = false;
+    for scope in std::iter::successors(node, Node::parent) {
+        let kind = scope.kind();
+        if scope.has_error() {
+            scopes.incomplete = scopes.related.is_none()
+                || (intent.handlers && is_try(scope))
+                || (intent.branches && matches!(kind, "if_statement" | "if_expression"));
+            break;
+        }
+        let first = scope.start_position().row + 1;
+        let end = scope.end_position();
+        let last = end.row + usize::from(end.column != 0);
+        if last <= row {
+            continue;
+        }
+        let fits = last < first + MAX_ENCLOSING_LINES;
+        if is_function(kind)
+            || matches!(
+                kind,
+                "struct_item"
+                    | "enum_item"
+                    | "trait_item"
+                    | "impl_item"
+                    | "type_item"
+                    | "class_declaration"
+                    | "class_definition"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "type_alias_declaration"
+                    | "type_declaration"
+                    | "type_spec"
+                    | "struct_specifier"
+                    | "class_specifier"
+                    | "enum_specifier"
+                    | "constructor_declaration"
+                    | "arrow_function"
+                    | "function_expression"
+                    | "export_statement"
+                    | "decorated_definition"
+            )
+            || (matches!(kind, "variable_declarator" | "assignment_expression")
+                && assigns_function(scope))
+        {
+            let body = scope
+                .child_by_field_name("body")
+                .map(|body| body.start_position());
+            let before_body = body.is_some_and(|start| point < start);
+            if before_body && is_function(kind) {
+                scopes.signature_end = body;
+            }
+            let header = first == row + 1 || before_body;
+            if header {
+                scopes.blocks.clear();
+            }
+            if header || fits {
+                scopes.enclosing = Some(first..=last);
+            }
+            break;
+        }
+        // Prefer the nearest requested handler chain over a local guard inside one branch.
+        let related = if intent.handlers && !found_handler && is_try(scope) {
+            found_handler = true;
+            Some(first..=last)
+        } else if !found_chain && !found_handler && is_branch_root(scope, point, intent) {
+            found_chain = true;
+            Some(first..=last)
+        } else if !found_handler && !found_chain && kind == "match_arm" {
+            let arms = guarded_arms(scope, source);
+            found_chain = arms.is_some();
+            arms
+        } else if intent.guards && scopes.related.is_none() && fits && is_statement(scope) {
+            guarded_start(scope, source, &relevant_guard).map(|start| start..=last)
+        } else {
+            None
+        };
+        if let Some(range) = related {
+            if *range.end() >= *range.start() + MAX_ENCLOSING_LINES {
+                // A clipped range would hide the guard or handler the query needs.
+                scopes.incomplete = true;
+                break;
+            }
+            scopes.related = Some(range);
+        }
+        // The condition governs the consequence, not a sibling else branch.
+        if intent.condition
+            && scopes.condition.is_none()
+            && matches!(kind, "if_expression" | "if_statement")
+            && let Some(body) = scope.child_by_field_name("consequence")
+            && body.start_position() <= point
+            && point < body.end_position()
+            && let Some(condition) = scope.child_by_field_name("condition")
+        {
+            let end = body.end_position();
+            let last = end.row + usize::from(end.column != 0);
+            if first < last && last < first + MAX_ENCLOSING_LINES {
+                scopes.condition = Some((condition.byte_range(), first..=last));
+            }
+        }
+        // Leave room for the enclosing definition in the three candidates per hit.
+        if scopes.blocks.len() < 2
+            && fits
+            && first < last
+            && matches!(
+                kind,
+                "if_expression"
+                    | "if_statement"
+                    | "match_expression"
+                    | "match_arm"
+                    | "switch_statement"
+                    | "switch_case"
+                    | "case_statement"
+                    | "case_clause"
+                    | "for_expression"
+                    | "for_statement"
+                    | "for_in_statement"
+                    | "while_expression"
+                    | "while_statement"
+                    | "loop_expression"
+                    | "try_statement"
+                    | "try_with_resources_statement"
+                    | "catch_clause"
+                    | "catch_block"
+                    | "except_clause"
+                    | "finally_clause"
+                    | "finally_block"
+                    | "closure_expression"
+                    | "async_block"
+                    | "unsafe_block"
+                    | "block_expression"
+                    | "let_declaration"
+                    | "lexical_declaration"
+                    | "local_variable_declaration"
+                    | "expression_statement"
+            )
+        {
+            let range = first..=last;
+            if scopes.blocks.last() != Some(&range) {
+                scopes.blocks.push(range);
+            }
+        }
+    }
+    scopes
+}
+
 fn enclosing_function(node: Node<'_>, start: usize, source: &str) -> Option<String> {
     for scope in std::iter::successors(Some(node), Node::parent) {
-        if !matches!(
-            scope.kind(),
-            "function_item"
-                | "function_definition"
-                | "function_declaration"
-                | "method_definition"
-                | "method_declaration"
-                | "generator_function_declaration"
-        ) {
+        if !is_function(scope.kind()) {
             continue;
         }
         let mut name = scope

@@ -11,13 +11,9 @@ use regex::Regex;
 
 use crate::{
     Chunk,
-    index::{
-        Bm25Index, Spelled, SymbolIndex, last_segment, normalize_word, split_identifier, tokenize,
-    },
+    index::{Bm25Index, SymbolIndex, last_segment, normalize_word, split_identifier},
 };
 
-/// Added to each file's best chunk, scaled by the file's share of the candidate score mass.
-const FILE_COHERENCE: f32 = 0.2;
 /// Added to chunks that define the queried symbol.
 const DEFINITION: f32 = 3.0;
 /// Overload signatures keep this share of the boost their implementation gets.
@@ -28,11 +24,6 @@ const EMBEDDED_DEFINITION_SCALE: f32 = 0.5;
 /// but here every match is boosted, not only the best candidates, so files that merely share a
 /// word with the query would outrank closer code.
 const PATH_WORDS: f32 = 0.5;
-/// Added to definitions whose long compound name the query spells out as a phrase.
-const PHRASE_NAME: f32 = 1.0;
-const PHRASE_NAME_MIN_WORDS: usize = 3;
-/// Added to the `base<Operation>` definition of the query's leading word.
-const BASE_OPERATION: f32 = 0.5;
 
 pub(super) const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from", "has", "have",
@@ -72,18 +63,13 @@ pub fn apply(
     if scores.is_empty() {
         return;
     }
-    let symbol = is_symbol_query(query, symbols);
-    let definition = symbol || DEFINITION_QUERY.is_match(query);
-    if definition {
-        boost_file_coherence(scores, chunks);
-    }
     let max = scores.values().copied().fold(0.0_f32, f32::max);
-    if symbol {
+    if is_symbol_query(query, symbols) {
         let name = last_segment(query).to_owned();
         boost_definitions(scores, chunks, symbols, &[name], max * DEFINITION);
     } else {
         boost_path_words(scores, chunks, bm25, query, max);
-        if !definition {
+        if !DEFINITION_QUERY.is_match(query) {
             return;
         }
         let names = WORD
@@ -111,155 +97,7 @@ pub fn apply(
                     *score += max * DEFINITION;
                 }
             }
-        } else {
-            let spelled = symbols.spelled_out(query);
-            boost_phrase_names(scores, chunks, symbols, &spelled, max);
-            boost_base_operation(scores, chunks, symbols, query, max);
-            promote_spelled_definitions(scores, chunks, symbols, &spelled, query);
         }
-    }
-}
-
-/// Compound names of several content words that the query spells out completely and in their
-/// own order ("schedule an update on a Fiber" -> `scheduleUpdateOnFiber`) are specific enough to
-/// lift their defining candidates across files.
-fn boost_phrase_names(
-    scores: &mut HashMap<usize, f32>,
-    chunks: &[Chunk],
-    symbols: &SymbolIndex,
-    spelled: &[Spelled<'_>],
-    max: f32,
-) {
-    for spelled in spelled
-        .iter()
-        .filter(|spelled| spelled.unmatched == 0 && spelled.in_order)
-    {
-        let content_words = split_identifier(spelled.symbol)
-            .into_iter()
-            .skip(1)
-            .filter(|word| !STOPWORDS.contains(&word.as_str()))
-            .collect::<HashSet<_>>()
-            .len();
-        if content_words < PHRASE_NAME_MIN_WORDS {
-            continue;
-        }
-        let defining = symbols.defining_chunks(spelled.symbol);
-        for (position, &chunk) in defining.iter().enumerate() {
-            if let (false, Some(score)) = (
-                is_overload(defining, position, chunks),
-                scores.get_mut(&chunk),
-            ) {
-                *score += max * PHRASE_NAME;
-            }
-        }
-    }
-}
-
-/// An imperative query's leading word names the operation, and `base<Operation>` is the
-/// conventional name of its core implementation (`baseCompile` or `base_compile` behind `compile`). Such a
-/// definition rises above its file's best candidate; the definition index is exhaustive, so it
-/// joins the candidates even when retrieval missed its file.
-fn boost_base_operation(
-    scores: &mut HashMap<usize, f32>,
-    chunks: &[Chunk],
-    symbols: &SymbolIndex,
-    query: &str,
-    max: f32,
-) {
-    let Some(operation) = tokenize(query).into_iter().next() else {
-        return;
-    };
-    let mut capitalized = operation.clone();
-    capitalized[..1].make_ascii_uppercase();
-    let names = [format!("base{capitalized}"), format!("base_{operation}")];
-    if names
-        .iter()
-        .all(|name| symbols.defining_chunks(name).is_empty())
-    {
-        return;
-    }
-    let file_best = file_best(scores, chunks);
-    for name in &names {
-        let defining = symbols.defining_chunks(name);
-        for (position, &chunk) in defining.iter().enumerate() {
-            if !is_overload(defining, position, chunks) {
-                let best = file_best.get(chunks[chunk].file_path.as_str()).copied();
-                let score = scores.entry(chunk).or_default();
-                *score = score.max(best.unwrap_or_default()) + max * BASE_OPERATION;
-            }
-        }
-    }
-}
-
-/// Within each candidate file, lifts the definition the query names to the file's best score.
-/// Preference: the file's eponymous definition when the query uses the file name as a word
-/// ("watch ..." -> `watch` in watch.ts), then the compound name the query spells out best
-/// ("create a DOM root" -> `createRoot`). File order is unchanged; only the chunk representing
-/// the file moves.
-fn promote_spelled_definitions<'a>(
-    scores: &mut HashMap<usize, f32>,
-    chunks: &'a [Chunk],
-    symbols: &SymbolIndex,
-    spelled: &[Spelled<'_>],
-    query: &str,
-) {
-    let best = file_best(scores, chunks);
-    // Per file, the lowest key wins: eponymous first, then the name that starts earliest in the
-    // query (identifiers read like the phrase; a verbatim mention counts at its own position),
-    // covers more of it, misses fewer words, is lowercase like prose (the `defineComponent`
-    // function over the `DefineComponent` type), and scores higher on its own.
-    type Key = (u8, usize, Reverse<usize>, usize, bool, f32);
-    let mut promoted = HashMap::<&str, (Key, usize)>::new();
-    let mut offer = |path: &'a str, chunk: usize, key: Key| {
-        let entry = promoted.entry(path).or_insert((key, chunk));
-        if (key, chunk) < *entry {
-            *entry = (key, chunk);
-        }
-    };
-    let own = |chunk: usize| -scores.get(&chunk).copied().unwrap_or_default();
-    let words = tokenize(query)
-        .iter()
-        .map(|word| normalize_word(word))
-        .collect::<Vec<_>>();
-    for &path in best.keys() {
-        let stem = normalize_word(&file_stem(path));
-        if let (Some(at), Some(chunk)) = (
-            words.iter().position(|word| *word == stem),
-            symbols.eponymous_chunk(path),
-        ) {
-            offer(path, chunk, (0, at, Reverse(1), 0, false, own(chunk)));
-        }
-    }
-    for spelled in spelled {
-        let verbatim = normalize_word(&spelled.symbol.to_ascii_lowercase());
-        let first = words
-            .iter()
-            .position(|word| *word == verbatim)
-            .unwrap_or(spelled.first);
-        let defining = symbols.defining_chunks(spelled.symbol);
-        for (position, &chunk) in defining.iter().enumerate() {
-            let path = chunks[chunk].file_path.as_str();
-            // A name equal to its file's (`EqualsBuilder` in EqualsBuilder.java) identifies the
-            // file, which ranking already chose, not a place in it.
-            let names_file = spelled.symbol.eq_ignore_ascii_case(&file_stem(path));
-            if best.contains_key(path) && !names_file && !is_overload(defining, position, chunks) {
-                let capitalized = spelled.symbol.starts_with(|c: char| c.is_ascii_uppercase());
-                let key = (
-                    1,
-                    first,
-                    Reverse(spelled.matched),
-                    spelled.unmatched,
-                    capitalized,
-                    own(chunk),
-                );
-                offer(path, chunk, key);
-            }
-        }
-    }
-    for (path, (_, chunk)) in promoted {
-        let score = scores.entry(chunk).or_default();
-        // The slight excess makes the definition rank first within its file.
-        *score = score.max(best[path] * 1.0001);
     }
 }
 
@@ -273,37 +111,6 @@ fn is_overload(defining: &[usize], position: usize, chunks: &[Chunk]) -> bool {
         && defining
             .get(position + 1)
             .is_some_and(|&next| chunks[next].file_path == chunk.file_path)
-}
-
-fn boost_file_coherence(scores: &mut HashMap<usize, f32>, chunks: &[Chunk]) {
-    let max = scores.values().copied().fold(0.0_f32, f32::max);
-    let mut file_sum = HashMap::<&str, f32>::new();
-    let mut best = HashMap::<&str, usize>::new();
-    // Ordered, because summing floats in a varying order can swap nearly equal results.
-    let mut ordered = scores
-        .iter()
-        .map(|(&index, &score)| (index, score))
-        .collect::<Vec<_>>();
-    ordered.sort_unstable_by_key(|(index, _)| *index);
-    for (index, score) in ordered {
-        let path = chunks[index].file_path.as_str();
-        *file_sum.entry(path).or_default() += score;
-        best.entry(path)
-            .and_modify(|current| {
-                if score > scores[current] {
-                    *current = index;
-                }
-            })
-            .or_insert(index);
-    }
-    let max_sum = file_sum
-        .values()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .max(f32::EPSILON);
-    for (path, index) in best {
-        *scores.entry(index).or_default() += max * FILE_COHERENCE * file_sum[path] / max_sum;
-    }
 }
 
 /// Adds `unit` to every chunk defining one of `names`; the definition index is exhaustive, so
@@ -479,7 +286,6 @@ mod tests {
             chunk("b.rs", "struct Foo {}"),
         ];
         let symbols = SymbolIndex::from_files(&mut [crate::index::IndexedFile {
-            path: "a.rs".into(),
             definitions: crate::index::extract_definitions(&chunks),
             lexical_documents: Vec::new(),
             chunks: chunks.to_vec(),

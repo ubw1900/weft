@@ -7842,6 +7842,13 @@ pub(crate) fn ai_settings_data(cx: &App) -> Vec<SettingsPage> {
                 })),
                 files: USER,
             }),
+            SettingsPageItem::CustomAction(CustomActionItem {
+                title: "低成本代码检索".into(),
+                description: Some("需要根据每轮结果继续追查代码时，主模型可委派检索模型一次找齐相关源码，减少主模型请求。简单查找、可并行的查询、查找全部引用和搜索后直接阅读由主模型处理。".into()),
+                search_aliases: &["low_cost_code_search", "fast_context_search", "fast_context_search_model", "检索模型", "Token"],
+                render_control: Arc::new(|_, window, cx| crate::render_fast_context_search(window, cx)),
+                files: USER,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "单文件审查",
                 description: "启用后,助手的编辑也将显示在单文件缓冲区中以供审查。",
@@ -7935,6 +7942,32 @@ pub(crate) fn ai_settings_data(cx: &App) -> Vec<SettingsPage> {
                             .agent
                             .get_or_insert_default()
                             .expand_terminal_card = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Grep 匹配前的行数",
+                description: "助手搜索代码时，每处匹配前额外返回的行数（0–5）。",
+                field: Box::new(SettingField {
+                    json_path: Some("agent.grep_context_before"),
+                    pick: |settings| settings.agent.as_ref()?.grep_context_before.as_ref(),
+                    write: |settings, value, _| {
+                        settings.agent.get_or_insert_default().grep_context_before = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Grep 匹配后的行数",
+                description: "助手搜索代码时，每处匹配后额外返回的行数（0–10）。",
+                field: Box::new(SettingField {
+                    json_path: Some("agent.grep_context_after"),
+                    pick: |settings| settings.agent.as_ref()?.grep_context_after.as_ref(),
+                    write: |settings, value, _| {
+                        settings.agent.get_or_insert_default().grep_context_after = value;
                     },
                 }),
                 metadata: None,

@@ -39,7 +39,7 @@ use settings::{
     Settings as _, SettingsStore,
 };
 use ui::{
-    ButtonLink, ConfiguredApiCard, ContextMenu, ContextMenuEntry, Divider, DropdownMenu,
+    ButtonLink, Chip, ConfiguredApiCard, ContextMenu, ContextMenuEntry, Divider, DropdownMenu,
     DropdownStyle, IconPosition, Indicator, PopoverMenu, PopoverMenuHandle, Switch, ToggleState,
     Tooltip, prelude::*,
 };
@@ -235,7 +235,7 @@ fn render_antigravity_model_group(
                 )
             })
             .children(models.into_iter().map(|model| {
-                model_row_with_name(model.name.clone().into(), model.value.0.to_string().into())
+                model_row_with_name(model.name.clone().into(), model.value.0.to_string().into(), None)
             })),
     )
 }
@@ -416,7 +416,10 @@ fn render_provider_group(
         Some(ProviderSettingsView::SubPage(settings)) => settings.model_refresh,
         _ => None,
     };
-    let refresh_error = model_refresh.as_ref().and_then(|refresh| refresh.error.clone());
+    let refresh_error = model_refresh
+        .as_ref()
+        .and_then(|refresh| refresh.error.clone())
+        .or_else(|| language_models::model_pricing::load_error(&models, cx));
 
     let icon = match provider.icon() {
         IconOrSvg::Svg(path) => Icon::from_external_svg(path),
@@ -703,7 +706,11 @@ fn render_model_row(
             )
         });
 
-    model_row_with_name(model.name.0.clone(), model_id.0.clone())
+    model_row_with_name(
+        model.name.0.clone(),
+        model_id.0.clone(),
+        model.model_cost_info().map(|cost| cost.to_shared_string()),
+    )
         .child(
             div().flex_none().child(
                 Label::new(format!(
@@ -726,7 +733,7 @@ fn render_model_row(
         .into_any_element()
 }
 
-fn model_row_with_name(name: SharedString, id: SharedString) -> Div {
+fn model_row_with_name(name: SharedString, id: SharedString, cost: Option<SharedString>) -> Div {
     let show_id = name != id;
     h_flex()
         .w_full()
@@ -746,6 +753,24 @@ fn model_row_with_name(name: SharedString, id: SharedString) -> Div {
                             .size(LabelSize::Small)
                             .color(Color::Muted)
                             .truncate(),
+                    )
+                })
+                .when_some(cost, |this, cost| {
+                    let tooltip = if cost.ends_with('×') {
+                        format!("成本倍率: {}", cost)
+                    } else {
+                        format!("每百万 Token 成本: {}", cost)
+                    };
+                    this.child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .top(px(1.))
+                            .child(
+                                Chip::new(cost)
+                                    .label_size(LabelSize::Small)
+                                    .tooltip(Tooltip::text(tooltip)),
+                            ),
                     )
                 }),
         )

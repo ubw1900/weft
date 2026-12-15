@@ -10,7 +10,7 @@ use gpui::{
     DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription, Task,
     prelude::*,
 };
-use language_model::{LanguageModel, LanguageModelEffortLevel, LanguageModelRegistry};
+use language_model::{DisabledReason, LanguageModel, LanguageModelEffortLevel, LanguageModelRegistry};
 use language_model_selector::{
     ModelSelectorListItem, context_window_options, effort_slider, format_context_tokens,
     model_picker_surface_bg,
@@ -151,7 +151,10 @@ fn render_subagent_row(config: SubagentConfig, cx: &mut Context<SettingsWindow>)
             h_flex()
                 .flex_none()
                 .gap_1()
-                .child(render_model_picker(target.clone(), cx))
+                .child(render_model_picker(
+                    ModelTarget::Subagent(target.clone()),
+                    model_trigger_label(config.model.as_ref(), cx),
+                ))
                 .child(
                     IconButton::new(
                         SharedString::from(format!("subagent-edit-{row_id}")),
@@ -249,13 +252,26 @@ impl SubagentTarget {
             Self::Custom(name) => format!("custom-{name}"),
         }
     }
+}
 
+// === Model picker ===
+
+#[derive(Clone)]
+enum ModelTarget {
+    Subagent(SubagentTarget),
+    FastContextSearch,
+}
+
+impl ModelTarget {
     fn model_selection(&self, cx: &App) -> Option<LanguageModelSelection> {
         let settings = AgentSettings::get_global(cx);
         match self {
-            Self::General => settings.subagent_model.clone(),
-            Self::Search => settings.subagents.search_model.clone(),
-            Self::Custom(name) => settings.subagents.custom.get(name)?.model.clone(),
+            Self::FastContextSearch => settings.fast_context_search_model.clone(),
+            Self::Subagent(SubagentTarget::General) => settings.subagent_model.clone(),
+            Self::Subagent(SubagentTarget::Search) => settings.subagents.search_model.clone(),
+            Self::Subagent(SubagentTarget::Custom(name)) => {
+                settings.subagents.custom.get(name)?.model.clone()
+            }
         }
     }
 
@@ -264,9 +280,12 @@ impl SubagentTarget {
         settings::update_settings_file(<dyn fs::Fs>::global(cx), cx, move |settings, _| {
             let agent = settings.agent.get_or_insert_default();
             match target {
-                Self::General => agent.subagent_model = selection,
-                Self::Search => agent.subagents.get_or_insert_default().search_model = selection,
-                Self::Custom(name) => {
+                Self::FastContextSearch => agent.fast_context_search_model = selection,
+                Self::Subagent(SubagentTarget::General) => agent.subagent_model = selection,
+                Self::Subagent(SubagentTarget::Search) => {
+                    agent.subagents.get_or_insert_default().search_model = selection;
+                }
+                Self::Subagent(SubagentTarget::Custom(name)) => {
                     if let Some(custom) = agent
                         .subagents
                         .as_mut()
@@ -281,7 +300,25 @@ impl SubagentTarget {
     }
 }
 
-// === Model picker ===
+fn search_models(cx: &App) -> Vec<LanguageModel> {
+    LanguageModelRegistry::read_global(cx)
+        .visible_providers()
+        .into_iter()
+        .filter(|provider| provider.is_added(cx))
+        .flat_map(|provider| {
+            let authenticated = provider.is_authenticated(cx);
+            let mut models = provider.provided_models(cx);
+            for model in &mut models {
+                if !authenticated {
+                    model.disabled_reason = Some(DisabledReason::new("请先登录服务商"));
+                } else if model.disabled_reason.is_none() && !model.supports_tools() {
+                    model.disabled_reason = Some(DisabledReason::new("此模型不支持工具调用"));
+                }
+            }
+            models
+        })
+        .collect()
+}
 
 /// Models of authenticated providers.
 fn available_models(cx: &App) -> Vec<LanguageModel> {
@@ -371,17 +408,23 @@ fn model_trigger_label(selection: Option<&LanguageModelSelection>, cx: &App) -> 
     }
 }
 
-fn render_model_picker(target: SubagentTarget, cx: &App) -> AnyElement {
-    let id = target.id();
-    let label = model_trigger_label(target.model_selection(cx).as_ref(), cx);
+pub(crate) fn render_search_model_picker(label: SharedString) -> AnyElement {
+    render_model_picker(ModelTarget::FastContextSearch, label)
+}
+
+fn render_model_picker(target: ModelTarget, label: SharedString) -> AnyElement {
+    let (id, aria_label) = match &target {
+        ModelTarget::FastContextSearch => ("fast-context-search".to_owned(), "检索模型"),
+        ModelTarget::Subagent(target) => (target.id(), "子代理模型"),
+    };
+    let handle = ui::PopoverMenuHandle::default();
     PopoverMenu::new(SharedString::from(format!("subagent-model-picker-{id}")))
-        .trigger(
-            crate::render_picker_trigger_button(
-                format!("subagent-model-trigger-{id}").into(),
-                label,
-            )
-            .aria_label("子代理模型"),
-        )
+        .trigger(crate::wire_picker_trigger_a11y(
+            crate::render_picker_trigger_button(format!("subagent-model-trigger-{id}").into(), label)
+                .aria_label(aria_label),
+            handle.clone(),
+        ))
+        .with_handle(handle)
         .menu(move |window, cx| {
             let target = target.clone();
             let picker = cx.new(|cx| subagent_model_picker(target, window, cx));
@@ -434,7 +477,7 @@ impl Render for AgentSizedModelPicker {
 }
 
 struct SubagentModelPickerDelegate {
-    target: SubagentTarget,
+    target: ModelTarget,
     models: Vec<LanguageModel>,
     selected_index: usize,
     keyboard_selection: bool,
@@ -447,7 +490,7 @@ impl SubagentModelPickerDelegate {
     /// Selects `model` with `context_window`, keeping its saved effort when it
     /// is already the selected model.
     fn set_context_window(
-        target: &SubagentTarget,
+        target: &ModelTarget,
         model: &LanguageModel,
         context_window: Option<u64>,
         cx: &mut App,
@@ -570,12 +613,15 @@ fn render_context_option(
 }
 
 fn subagent_model_picker(
-    target: SubagentTarget,
+    target: ModelTarget,
     window: &mut Window,
     cx: &mut Context<SubagentModelPicker>,
 ) -> SubagentModelPicker {
     let selection = target.model_selection(cx);
-    let models = available_models(cx);
+    let models = match target {
+        ModelTarget::Subagent(_) => available_models(cx),
+        ModelTarget::FastContextSearch => search_models(cx),
+    };
     let selected_index = selection
         .as_ref()
         .and_then(|selection| {
@@ -616,7 +662,7 @@ impl PickerDelegate for SubagentModelPickerDelegate {
     }
 
     fn name() -> &'static str {
-        "子代理模型选择器"
+        "模型选择器"
     }
 
     fn match_count(&self) -> usize {
@@ -716,22 +762,29 @@ impl PickerDelegate for SubagentModelPickerDelegate {
             .as_ref()
             .is_some_and(|selection| is_selected_model(model, selection));
         let is_editing = self.editing_model == Some(ix);
-        Some(
-            ModelSelectorListItem::new(ix, model.name().0)
-                .spacious()
-                .detail(Some(model_detail(model, selection.as_ref())))
-                .disabled(model.disabled_reason.clone())
-                .is_selected(is_selected)
-                .is_focused(selected && self.keyboard_selection)
-                .on_edit(
-                    is_editing,
-                    cx.listener(move |picker, _, _window, cx| {
-                        picker.delegate.editing_model = if is_editing { None } else { Some(ix) };
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-        )
+        let item = ModelSelectorListItem::new(ix, model.name().0)
+            .spacious()
+            .detail(Some(model_detail(model, selection.as_ref())))
+            .disabled(model.disabled_reason.clone())
+            .is_selected(is_selected)
+            .is_focused(selected && self.keyboard_selection)
+            .on_edit(
+                is_editing,
+                cx.listener(move |picker, _, _window, cx| {
+                    picker.delegate.editing_model = if is_editing { None } else { Some(ix) };
+                    cx.notify();
+                }),
+            );
+        if matches!(self.target, ModelTarget::FastContextSearch) && model.disabled_reason.is_none() {
+            return Some(
+                div()
+                    .id(("search-model", ix))
+                    .tooltip(Tooltip::text(crate::search_model_detail(model)))
+                    .child(item)
+                    .into_any_element(),
+            );
+        }
+        Some(item.into_any_element())
     }
 
     fn render_header(
@@ -739,6 +792,10 @@ impl PickerDelegate for SubagentModelPickerDelegate {
         _window: &mut Window,
         cx: &mut Context<SubagentModelPicker>,
     ) -> Option<AnyElement> {
+        let default_label = match self.target {
+            ModelTarget::Subagent(_) => FOLLOW_THREAD_MODEL,
+            ModelTarget::FastContextSearch => "自动 · 最低输入价格",
+        };
         let is_selected = self.target.model_selection(cx).is_none();
         Some(
             v_flex()
@@ -747,7 +804,7 @@ impl PickerDelegate for SubagentModelPickerDelegate {
                 .child(
                     div().p_1().child(
                         ButtonLike::new("follow-thread-model")
-                            .aria_label(FOLLOW_THREAD_MODEL)
+                            .aria_label(default_label)
                             .full_width()
                             .height(rems_from_px(28_f32).into())
                             .style(ButtonStyle::Filled)
@@ -757,7 +814,7 @@ impl PickerDelegate for SubagentModelPickerDelegate {
                                     .px_1()
                                     .justify_between()
                                     .child(
-                                        Label::new(FOLLOW_THREAD_MODEL)
+                                        Label::new(default_label)
                                             .size(LabelSize::Custom(rems_from_px(15.4)))
                                             .color(Color::Muted),
                                     )
@@ -788,8 +845,10 @@ impl PickerDelegate for SubagentModelPickerDelegate {
         cx: &mut Context<SubagentModelPicker>,
     ) -> Option<AnyElement> {
         let selection = self.target.model_selection(cx)?;
-        let model = find_model(&selection, cx)?;
-        let (levels, selected_ix) = effort_levels(&model, Some(&selection))?;
+        let model = self.models.iter().find(|model| {
+            model.disabled_reason.is_none() && is_selected_model(model, &selection)
+        })?;
+        let (levels, selected_ix) = effort_levels(model, Some(&selection))?;
         let target = self.target.clone();
         let on_select = move |effort: &SharedString, _window: &mut Window, cx: &mut App| {
             let mut selection = selection.clone();

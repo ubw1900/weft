@@ -2,9 +2,7 @@ use std::rc::Rc;
 
 use gpui::{ClickEvent, prelude::*};
 use language_model::{DisabledReason, LanguageModelEffortLevel};
-use ui::{
-    Chip, KeyBinding, ListItem, ListItemSpacing, PopoverMouseDownTrigger, Tooltip, prelude::*,
-};
+use ui::{KeyBinding, ListItem, ListItemSpacing, PopoverMouseDownTrigger, Tooltip, prelude::*};
 use zed_actions::agent::{CycleFavoriteModels, ToggleModelSelector};
 
 #[derive(IntoElement)]
@@ -58,7 +56,6 @@ pub struct ModelSelectorListItem {
     on_edit: Option<Rc<dyn Fn(&(), &mut Window, &mut App) + 'static>>,
     is_editing: bool,
     spacious: bool,
-    cost_info: Option<SharedString>,
     detail: Option<SharedString>,
 }
 
@@ -73,7 +70,6 @@ impl ModelSelectorListItem {
             on_edit: None,
             is_editing: false,
             spacious: false,
-            cost_info: None,
             detail: None,
         }
     }
@@ -105,11 +101,6 @@ impl ModelSelectorListItem {
 
     pub fn spacious(mut self) -> Self {
         self.spacious = true;
-        self
-    }
-
-    pub fn cost_info(mut self, cost_info: Option<SharedString>) -> Self {
-        self.cost_info = cost_info;
         self
     }
 
@@ -170,18 +161,6 @@ impl RenderOnce for ModelSelectorListItem {
                                     .truncate(),
                             ),
                         )
-                    })
-
-                    .when_some(self.cost_info, |this, cost_info| {
-                        let tooltip_text = if cost_info.ends_with('×') {
-                            format!("成本倍率: {}", cost_info)
-                        } else if cost_info.contains('$') {
-                            format!("每百万 Token 成本: {}", cost_info)
-                        } else {
-                            format!("成本: {}", cost_info)
-                        };
-
-                        this.child(Chip::new(cost_info).tooltip(Tooltip::text(tooltip_text)))
                     }),
             )
             .end_slot(

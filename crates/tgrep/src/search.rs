@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
 use rayon::prelude::*;
@@ -59,7 +60,10 @@ pub struct SearchRequest {
     /// ripgrep file type names, e.g. `rust`.
     pub file_types: Vec<String>,
     pub hidden: bool,
-    pub context_lines: usize,
+    pub before_context: usize,
+    pub after_context: usize,
+    /// Remaining bytes for retaining decoded sources across parallel workers and roots.
+    pub source_budget: Option<Arc<AtomicUsize>>,
     pub max_count: Option<usize>,
     pub scope: SearchScope,
     pub output_mode: SearchOutputMode,
@@ -119,6 +123,8 @@ pub struct FileResult {
     pub path: String,
     /// Matching and context lines in line order.
     pub lines: Vec<ResultLine>,
+    /// Decoded file contents when requested and within the shared source budget.
+    pub source: Option<String>,
     /// 1-based first matching line in the complete file, before pagination.
     pub first_match_line: usize,
     pub matched_lines: usize,
@@ -164,15 +170,15 @@ impl<'a> PreparedSearch<'a> {
                 ..MatcherConfig::default()
             },
         )?;
-        let context_lines = if request.output_mode == SearchOutputMode::Content {
-            request.context_lines
+        let (before_context, after_context) = if request.output_mode == SearchOutputMode::Content {
+            (request.before_context, request.after_context)
         } else {
-            0
+            (0, 0)
         };
         let match_options = MatchOptions {
             multiline: request.multiline,
-            before_context: context_lines,
-            after_context: context_lines,
+            before_context,
+            after_context,
             max_count: match request.output_mode {
                 // No file can contribute more than the skipped prefix and one page.
                 // One extra match distinguishes a full final page from a continuation.
@@ -345,7 +351,7 @@ impl<'a> PreparedSearch<'a> {
                 let keep = available.min(self.request.limit - entries);
                 if keep > 0 {
                     if self.request.output_mode == SearchOutputMode::Content {
-                        select_matches(&mut file, skip, keep, self.request.context_lines);
+                        select_matches(&mut file, skip, keep, self.request);
                     }
                     entries += keep;
                     files.push(file);
@@ -369,16 +375,7 @@ impl<'a> PreparedSearch<'a> {
         if !explicit && walker::is_binary_extension(&abs_path) {
             return None;
         }
-        let file = File::open(&abs_path).ok()?;
-        let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_FILE_SIZE {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_FILE_SIZE {
-            return None;
-        }
+        let bytes = read_file_bytes(&abs_path).ok()?;
 
         let decoded = encoding::decode_bytes(&bytes, EncodingMode::Auto);
         let slice = decoded.as_ref();
@@ -390,15 +387,26 @@ impl<'a> PreparedSearch<'a> {
             return None;
         }
 
-        if !self.request.multiline {
-            if let Some(prescan) = self.matcher.bytes_prescan() {
-                return self.search_bytes_fast(rel_path, slice, prescan, sniff_len);
+        let fast_result = if !self.request.multiline
+            && let Some(prescan) = self.matcher.bytes_prescan()
+        {
+            let result = self.search_bytes_fast(rel_path, slice, prescan, sniff_len)?;
+            if self.request.output_mode != SearchOutputMode::Content
+                || self
+                    .request
+                    .source_budget
+                    .as_ref()
+                    .is_none_or(|budget| budget.load(Ordering::Relaxed) < slice.len())
+            {
+                return Some(result);
             }
-        }
-
-        if slice.len() > sniff_len && memchr::memchr(0, &slice[sniff_len..]).is_some() {
-            return None;
-        }
+            Some(result)
+        } else {
+            if slice.len() > sniff_len && memchr::memchr(0, &slice[sniff_len..]).is_some() {
+                return None;
+            }
+            None
+        };
         let text = match decoded {
             Cow::Owned(transcoded) => String::from_utf8(transcoded)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
@@ -406,6 +414,10 @@ impl<'a> PreparedSearch<'a> {
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
             Cow::Borrowed(borrowed) => String::from_utf8_lossy(borrowed).into_owned(),
         };
+        if let Some(mut result) = fast_result {
+            result.source = self.retain_source(text);
+            return Some(result);
+        }
         let found = FileMatches::find(&text, &self.matcher, &self.match_options)
             .map_err(|error| log::warn!("tgrep: cannot search {rel_path}: {error}"))
             .ok()?;
@@ -414,6 +426,7 @@ impl<'a> PreparedSearch<'a> {
             return Some(FileResult {
                 path: rel_path.to_string(),
                 lines: Vec::new(),
+                source: None,
                 first_match_line,
                 matched_lines: found.matched_lines(),
             });
@@ -455,7 +468,19 @@ impl<'a> PreparedSearch<'a> {
             lines,
             first_match_line,
             matched_lines: found.matched_lines(),
+            source: self.retain_source(text),
         })
+    }
+
+    fn retain_source(&self, text: String) -> Option<String> {
+        self.request
+            .source_budget
+            .as_ref()?
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(text.capacity())
+            })
+            .ok()?;
+        Some(text)
     }
 
     /// Fast path for line-oriented standard regex searches: scans raw bytes
@@ -485,7 +510,7 @@ impl<'a> PreparedSearch<'a> {
         let mut first_match_line = None;
         let mut matched_lines = 0usize;
         let collect_content = self.request.output_mode == SearchOutputMode::Content;
-        let mut context = collect_content.then(|| ContextEmitter::new(slice, self.match_options.before_context));
+        let mut context = collect_content.then(|| ContextEmitter::new(slice, &self.match_options));
 
         for matched in matches {
             let keep_going = cursor
@@ -521,10 +546,37 @@ impl<'a> PreparedSearch<'a> {
         Some(FileResult {
             path: rel_path.to_string(),
             lines,
+            source: None,
             first_match_line,
             matched_lines,
         })
     }
+}
+
+fn read_file_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a searchable file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds search limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reload a match outside the retention budget with the same BOM handling as search.
+pub fn read_search_source(path: &Path) -> io::Result<String> {
+    let bytes = read_file_bytes(path)?;
+    Ok(encoding::decode_owned_with_fixups(bytes, EncodingMode::Auto).0)
 }
 
 fn decode_line(bytes: &[u8]) -> Cow<'_, str> {
@@ -536,17 +588,17 @@ fn decode_line(bytes: &[u8]) -> Cow<'_, str> {
 
 struct ContextEmitter<'a> {
     bytes: &'a [u8],
-    context_lines: usize,
+    options: &'a MatchOptions,
     lines: Vec<ResultLine>,
     last_emitted: Option<usize>,
     pending_after: Option<(usize, usize, usize)>,
 }
 
 impl<'a> ContextEmitter<'a> {
-    fn new(bytes: &'a [u8], context_lines: usize) -> Self {
+    fn new(bytes: &'a [u8], options: &'a MatchOptions) -> Self {
         Self {
             bytes,
-            context_lines,
+            options,
             lines: Vec::new(),
             last_emitted: None,
             pending_after: None,
@@ -554,14 +606,10 @@ impl<'a> ContextEmitter<'a> {
     }
 
     fn emit_match(&mut self, line: LineSlice, line_text: Cow<'_, str>, first_match: (usize, usize)) {
-        if self.context_lines > 0 {
-            if line.idx > 0 {
-                self.flush_after_up_to(line.idx - 1);
-            } else {
-                self.pending_after = None;
-            }
-            self.emit_before(line);
+        if self.pending_after.is_some() && line.idx > 0 {
+            self.flush_after_up_to(line.idx - 1);
         }
+        self.emit_before(line);
         self.lines.push(ResultLine {
             line_number: line.idx + 1,
             text: line_text.into_owned(),
@@ -569,11 +617,11 @@ impl<'a> ContextEmitter<'a> {
             first_match: Some(first_match),
         });
         self.last_emitted = Some(line.idx);
-        if self.context_lines > 0 && line.raw_end < self.bytes.len() {
+        if self.options.after_context > 0 && line.raw_end < self.bytes.len() {
             self.pending_after = Some((
                 line.idx + 1,
                 line.raw_end + 1,
-                line.idx.saturating_add(self.context_lines),
+                line.idx.saturating_add(self.options.after_context),
             ));
         }
     }
@@ -609,10 +657,10 @@ impl<'a> ContextEmitter<'a> {
     }
 
     fn emit_before(&mut self, line: LineSlice) {
-        if self.context_lines == 0 || line.idx == 0 {
+        if self.options.before_context == 0 || line.idx == 0 {
             return;
         }
-        let first_before = line.idx.saturating_sub(self.context_lines);
+        let first_before = line.idx.saturating_sub(self.options.before_context);
         let min_unemitted = self.last_emitted.map_or(0, |last| last + 1);
         let start_idx = first_before.max(min_unemitted);
         if start_idx >= line.idx {
@@ -653,7 +701,8 @@ impl<'a> ContextEmitter<'a> {
     }
 }
 
-fn select_matches(file: &mut FileResult, skip: usize, keep: usize, context_lines: usize) {
+/// Keep a page of matching lines and their existing context without searching again.
+pub fn select_matches(file: &mut FileResult, skip: usize, keep: usize, request: &SearchRequest) {
     let mut seen = 0;
     let mut kept = 0;
     let mut first_line = None;
@@ -663,7 +712,7 @@ fn select_matches(file: &mut FileResult, skip: usize, keep: usize, context_lines
             if seen >= skip && kept < keep {
                 kept += 1;
                 first_line.get_or_insert(line.line_number);
-                end_line = line.line_number.saturating_add(context_lines);
+                end_line = line.line_number.saturating_add(request.after_context);
             } else {
                 line.is_match = false;
                 line.first_match = None;
@@ -672,7 +721,7 @@ fn select_matches(file: &mut FileResult, skip: usize, keep: usize, context_lines
         }
     }
     if let Some(first_line) = first_line {
-        let start_line = first_line.saturating_sub(context_lines);
+        let start_line = first_line.saturating_sub(request.before_context);
         file.lines
             .retain(|line| line.line_number >= start_line && line.line_number <= end_line);
     } else {
@@ -700,6 +749,7 @@ mod tests {
             return Some(FileResult {
                 path: rel_path.to_string(),
                 lines: Vec::new(),
+                source: None,
                 first_match_line,
                 matched_lines: found.matched_lines(),
             });
@@ -740,6 +790,7 @@ mod tests {
             lines,
             first_match_line,
             matched_lines: found.matched_lines(),
+            source: None,
         })
     }
 
@@ -784,7 +835,8 @@ mod tests {
                                 pattern: pattern.to_string(),
                                 ignore_case,
                                 output_mode,
-                                context_lines,
+                                before_context: context_lines,
+                                after_context: context_lines,
                                 max_count,
                                 limit: 100,
                                 ..SearchRequest::default()

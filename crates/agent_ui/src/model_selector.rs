@@ -514,8 +514,7 @@ impl PickerDelegate for ModelPickerDelegate {
                                             cx.notify();
                                         }),
                                     )
-                                })
-                                .cost_info(model_info.cost.clone()),
+                                }),
                         )
                         .into_any_element(),
                 )

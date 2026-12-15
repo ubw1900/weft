@@ -25,7 +25,7 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - Avoid issuing multiple delegate calls for the same unresolved subproblem unless the new delegated task is genuinely different and necessary.
 /// - Narrow the delegated ask to the concrete output you need next.
 /// - Use sub-agents to search, investigate, or review, and make file changes yourself. Delegate edits only when the user asks for it, and then give each agent a disjoint set of files.
-/// - Prefer the `search` agent type for read-only lookups.
+/// - For source retrieval requiring repeated dependent searches, prefer `low_cost_code_search` when available. Use `scout` for read-only factual investigations.
 /// - When sending a follow-up using an existing agent session_id, the agent already has the context from the previous turn. Send only a short, direct message. Do NOT repeat the original task or context.
 ///
 /// ### Parallel delegation patterns

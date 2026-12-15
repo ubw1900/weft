@@ -4109,6 +4109,12 @@ pub enum TerminalProviderEvent {
 }
 
 #[derive(PartialEq, Eq, Debug)]
+pub enum RewindMode {
+    RestoreFiles,
+    KeepFiles,
+}
+
+#[derive(PartialEq, Eq, Debug)]
 pub enum ThreadStatus {
     Unconfirmed,
     Idle,
@@ -8430,11 +8436,18 @@ impl AcpThread {
         }
     }
 
-    /// Rewinds this thread to before the entry at `index`, removing it and all
-    /// subsequent entries while rejecting any action_log changes made from that point.
     pub fn rewind(
         &mut self,
         client_id: ClientUserMessageId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.rewind_with_mode(client_id, RewindMode::RestoreFiles, cx)
+    }
+
+    pub fn rewind_with_mode(
+        &mut self,
+        client_id: ClientUserMessageId,
+        mode: RewindMode,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let Some(truncate) = self.connection.truncate(self.session_id(), cx) else {
@@ -8444,21 +8457,28 @@ impl AcpThread {
         self.flush_streaming_text(cx);
         cx.spawn(async move |this, cx| {
             cx.update(|cx| truncate.run(client_id.clone(), cx)).await?;
-            this.update(cx, |this, cx| {
+            let checkpoint_id = client_id.as_shared_string();
+            let reject_edits = this.update(cx, |this, cx| {
                 this.flush_streaming_text(cx);
                 if let Some((ix, _)) = this.user_message_mut(&client_id) {
                     this.remove_entries_from(ix, cx);
                 }
-                this.action_log().update(cx, |action_log, cx| {
-                    action_log.reject_all_edits(cx)
+                this.action_log().update(cx, |log, cx| match mode {
+                    RewindMode::KeepFiles => {
+                        log.keep_edits_on_rewind(&checkpoint_id, cx);
+                        None
+                    }
+                    RewindMode::RestoreFiles => Some(log.reject_all_edits(cx)),
                 })
-            })?
-            .await;
-            // Also reverts edits that were already kept, back to before `client_id` was sent.
+            })?;
+            let Some(reject_edits) = reject_edits else {
+                return Ok(());
+            };
+            reject_edits.await;
+            // Also revert edits that were already kept.
             this.update(cx, |this, cx| {
-                this.action_log().update(cx, |action_log, cx| {
-                    action_log.restore_checkpoint(&client_id.as_shared_string(), cx)
-                })
+                this.action_log()
+                    .update(cx, |log, cx| log.restore_checkpoint(&checkpoint_id, cx))
             })?
             .await
         })

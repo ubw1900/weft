@@ -2,28 +2,30 @@ use crate::tools::TgrepIndexStore;
 use crate::tools::embedding_model::embedding_model;
 use crate::tools::tool_permissions::{normalize_windows_tool_path, resolve_external_path};
 use crate::{
-    AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext, ToolPermissionDecision,
+    AgentTool, Thread, ToolCallEventStream, ToolInput, ToolPermissionContext, ToolPermissionDecision,
     decide_permission_for_path,
 };
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::{AgentSettings, ToolRules};
 use anyhow::Result;
+use collections::{HashMap, HashSet};
 use futures::FutureExt as _;
-use gpui::{App, Entity, SharedString, Task};
+use gpui::{App, Entity, SharedString, Task, WeakEntity};
 use project::{Project, ProjectPath, WorktreeSettings};
 use schemars::JsonSchema;
 use semble_core::{
     StaticEmbedder,
-    search::{MatchedFile, rank_chunks},
+    search::{MatchSource, MatchedFile, ReadRange, rank_chunks},
 };
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::{
+    ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tgrep::{FileResult, ResultLine, SearchOutputMode, SearchRequest, SearchScope, WorktreeIndex};
@@ -33,16 +35,14 @@ use util::rel_path::RelPath;
 
 /// Searches file contents in the project for a regex or literal text.
 ///
-/// - Use it for exact text or regex matches in file contents, such as the definition of a symbol whose name you know, every occurrence of it, or all of its call sites. Never use it to search for paths; only file contents are searched.
-/// - Respects `.gitignore` and includes hidden files; skips binary files and files over 64 MiB. Only works for local projects.
-/// - `pattern` decides what can be found; `rankBy` decides what you see, keeping only the top 5 most relevant code chunks when more than 5 lines match. In `content` mode, set `rankBy` by default:
-///   - Use `rankBy` even for exact symbols, a single file, or alternatives joined by `|`. Describe the trigger, object, and intended behavior rather than repeating the symbol. Say explicitly if you want a definition, test, or example. For broad searches join likely terms with `|` and set `ignoreCase`, e.g. `restore.*(window|workspace)|reopen|last_session` with "restore windows when the application starts".
-///   - Omit `rankBy` ONLY for exhaustive searches where missing a single match would make your edit or conclusion wrong — specifically: (1) verifying code/symbols were completely deleted or migrated with no remaining references, (2) bulk edits/refactoring such as renaming a symbol, changing a signature, or updating every call site, (3) exhaustive impact or completeness audits, or (4) non-`content` modes (`files_with_matches`, `count`). Narrow exhaustive patterns with `\b` word boundaries or qualifiers such as `index\.`, or use `files_with_matches` when file names are enough, and follow `nextOffset` until there are no more results.
-///   - Up to 5 matching lines are returned directly. Otherwise the first 20,000 matching lines compete across all files, with at most 5 chunks per page, possibly all from one file. Much lower scores are omitted even from later pages. Never infer completeness from ranked results.
-/// - Narrow searches with `path` or `glob`.
-/// - Content results show a path followed by `N: text` for matching lines. A path can recur in ranked order. Each ranked chunk shows one matching line; `(+K more matching lines in LA-B)` gives the range to read if needed.
-/// - There is no `context` parameter; for surrounding code, complete functions, or control flow, use read_file near the returned line.
-/// - Content output is limited to 64 KiB including notices; other modes allow 1,000,000 bytes before notices. Long content lines show at most 500 characters around the first match, with omitted text marked; use read_file for complete lines.
+/// - Local file contents only, not paths. Respects `.gitignore`, includes hidden files, skips binary files and files over 64 MiB. Narrow with `path` or `glob`.
+/// - `pattern` selects matches; `rankBy` selects which to show. In `content` mode use `rankBy` even for exact symbols, one file or alternatives joined by `|`. Specify definitions, tests or examples when wanted.
+/// - Omit `rankBy` only for non-content modes or exhaustive searches where one missed match matters (deletion/migration checks, bulk edits, all callers, impact audits). Use boundaries (`\b`) or qualifiers, `files_with_matches` if paths suffice, and follow every `nextOffset`.
+/// - With `rankBy`, up to 10 matching lines stay in search order with reading hints. Otherwise the first 20,000 matching lines compete across files for up to 10 chunks per page, grouped by file in order of first appearance. Low scores are dropped even on later pages; never infer completeness.
+/// - Results show a path and `N: text` per match. With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count. Use suggested bounds by default; narrow unrelated code or expand for specific missing control flow or dependencies.
+/// - `[already read]` matches source still in context from `read_file` or `low_cost_code_search`. Reuse it directly. `[unread: L131-159,L181-200]` lists only the missing lines; use `read_file` with `ranges: [[131,159],[181,200]]` if needed.
+/// - `N- text` marks surrounding lines, not matches. Use `read_file` for complete functions or control flow.
+/// - Content output is limited to 64 KiB including notices; other modes allow 1,000,000 bytes before notices. Long content lines show at most 500 characters around the match (`rankBy` prefers a whole identifier), with omitted text marked; use read_file for complete lines.
 /// - DO NOT use HTML entities solely to escape characters in the tool parameters.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -51,10 +51,7 @@ pub struct GrepToolInput {
     /// Do NOT put a path here; it is only matched against file contents.
     pub pattern: String,
     /// Describe the trigger, object, and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol in `pattern`.
-    /// Default to setting this in `content` mode — including single-file `path` searches, exact names, and `|` patterns — unless you need every match (deletion verification, bulk edits/renames, or exhaustive audits).
-    /// MUST be written in English, whatever language the conversation, the code comments, or `pattern` use; translate it if needed. Any other language is rejected.
-    /// Only used in `content` mode; omit it in `files_with_matches` and `count` modes. When more than 5 lines match (within a single file or across files), the code chunks (such as functions) around the matches are ranked by relevance and at most the top 5 chunks are returned per page:
-    /// highest scores first regardless of file, one representative matching line per chunk. Chunks far less relevant than the best one are dropped.
+    /// Required by default in `content` mode unless every match is needed. Translate to English regardless of the conversation or pattern language; other languages are rejected.
     #[serde(default)]
     pub rank_by: Option<String>,
     /// A file or directory to search, starting with one of the project's root directory names (for example "backend/src"),
@@ -74,7 +71,7 @@ pub struct GrepToolInput {
     /// Match case-insensitively. Defaults to false. When true, do not list case variants in `pattern`: `camera` already matches `Camera`.
     #[serde(default)]
     pub ignore_case: bool,
-    /// `content` (default): only matching lines, to find code, inspect matches, call sites, or more matching locations, and to find the most relevant files.
+    /// `content` (default): matching lines, to find code, inspect call sites, and locate relevant files.
     /// `files_with_matches`: `path:line` once per file, with the 1-based first matching line and no code, to list every file that contains a symbol or text.
     /// `count`: `path:count`, counting matching lines in each complete file, not individual occurrences. Use it to compare totals across files, only when you need the numbers.
     #[serde(default)]
@@ -85,7 +82,7 @@ pub struct GrepToolInput {
     #[serde(default)]
     pub offset: usize,
     /// Maximum matching lines in content mode, files in other modes, or code chunks when `rankBy` ranks the results. Defaults to 100; must be greater than 0.
-    /// Ranked pages have at most 5 code chunks whatever the limit, so omit it when ranking. Byte limits may return fewer.
+    /// Ranked pages have at most 10 code chunks whatever the limit, so omit it when ranking. Byte limits may return fewer.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -113,27 +110,135 @@ impl GrepToolInput {
 
 const DEFAULT_LIMIT: u32 = 100;
 /// Models often pass a line-sized `limit`, and too many ranked chunks cost more than unranked lines.
-const MAX_RANKED_CHUNKS: u32 = 5;
+const MAX_RANKED_CHUNKS: u32 = 10;
 /// Results this short are cheaper to read than to rank.
-const MAX_UNRANKED_LINES: usize = 5;
+const MAX_UNRANKED_LINES: usize = 10;
+// Omit fragmented hints rather than listing only some of the missing lines.
+const MAX_READ_HINT_BYTES: usize = 96;
 // shortcut: matches past this many lines in path order are not ranked, raise it if broad patterns miss relevant files.
 const MAX_RANKED_LINES: usize = 20_000;
+/// Shared across roots; a broad query must not pin thousands of complete files.
+const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 1_000_000;
 const MAX_CONTENT_OUTPUT_BYTES: usize = 64 * 1024;
 // Keep pagination and cropping notices inside the content output budget.
 const CONTENT_NOTICE_BYTES: usize = 512;
-/// Starts the line below a ranked line that notes its chunk's other matching lines. Content lines
-/// start with their line number instead.
-pub const GREP_CHUNK_NOTE_PREFIX: &str = "  (+";
+/// Shared with the UI so both range notes and older `(+K ...)` notes are skipped as non-code.
+pub const GREP_CHUNK_NOTE_PREFIX: &str = "  (";
 
 pub struct GrepTool {
     project: Entity<Project>,
+    thread: WeakEntity<Thread>,
 }
 
 impl GrepTool {
-    pub fn new(project: Entity<Project>) -> Self {
-        Self { project }
+    pub fn new(project: Entity<Project>, thread: WeakEntity<Thread>) -> Self {
+        Self { project, thread }
+    }
+}
+
+struct FileReads {
+    mtime: fs::MTime,
+    outputs: Vec<Arc<str>>,
+}
+
+struct ReadHint {
+    mtime: fs::MTime,
+    text: String,
+}
+
+impl FileReads {
+    fn in_context(thread: &Thread, cx: &App) -> HashMap<PathBuf, Self> {
+        let project = thread.project().read(cx);
+        let log = thread.action_log().read(cx);
+        let mut reads = HashMap::default();
+        for (path, text) in thread.file_reads_in_context(None) {
+            let native = normalize_windows_tool_path(path, project.path_style(cx));
+            let path = native.as_deref().unwrap_or(path);
+            let Some(path) = project
+                .find_project_path(path, cx)
+                .and_then(|path| project.absolute_path(&path, cx))
+                .or_else(|| resolve_external_path(project, Path::new(path), cx))
+            else {
+                continue;
+            };
+            let Some(mtime) = log.file_read_time(&path) else {
+                continue;
+            };
+            reads
+                .entry(path)
+                .or_insert_with(|| Self {
+                    mtime,
+                    outputs: Vec::new(),
+                })
+                .outputs
+                .push(text);
+        }
+        reads
+    }
+
+    fn read_hint(&self, file: &FileResult, range: &RangeInclusive<usize>) -> Option<ReadHint> {
+        // Never reopen a file just for a hint when the search source budget was exhausted.
+        let source = file.source.as_deref()?;
+        let first = range.start().checked_sub(1)?;
+        let count = range.end().checked_sub(first)?;
+        let mut missing = source
+            .lines()
+            .skip(first)
+            .take(count)
+            .map(Some)
+            .collect::<Vec<_>>();
+        if count == 0 || missing.len() != count {
+            return None;
+        }
+        let mut remaining = count;
+        for output in self.outputs.iter().rev() {
+            for (number, text) in super::read_file_tool::complete_read_lines(output) {
+                if number > *range.end() {
+                    break;
+                }
+                if let Some(index) = number.checked_sub(*range.start())
+                    && let Some(line) = missing.get_mut(index)
+                    && *line == Some(text)
+                {
+                    *line = None;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Some(ReadHint {
+                            mtime: self.mtime,
+                            text: " [already read]".into(),
+                        });
+                    }
+                }
+            }
+        }
+        if remaining == count {
+            return None;
+        }
+
+        let mut text = String::from(" [unread: ");
+        let mut start = *range.start();
+        for run in missing.chunk_by(|left, right| left.is_some() == right.is_some()) {
+            let end = start + run.len() - 1;
+            if matches!(run.first(), Some(Some(_))) {
+                text.push_str(&format!("L{start}"));
+                if start != end {
+                    text.push_str(&format!("-{end}"));
+                }
+                text.push(',');
+                if text.len() > MAX_READ_HINT_BYTES {
+                    return None;
+                }
+            }
+            start = end + 1;
+        }
+        text.pop();
+        text.push(']');
+        Some(ReadHint {
+            mtime: self.mtime,
+            text,
+        })
     }
 }
 
@@ -217,6 +322,9 @@ impl AgentTool for GrepTool {
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         let project = self.project.clone();
+        let settings = AgentSettings::get_global(cx);
+        let before_context = settings.grep_context_before;
+        let after_context = settings.grep_context_after;
         cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|e| e.to_string())?;
             if input.limit == Some(0) {
@@ -244,6 +352,13 @@ impl AgentTool for GrepTool {
                     resolve_external_path(project, Path::new(path), cx)
                 })
             });
+            if event_stream.project_only
+                && let Some(path) = search_path.filter(|path| !matches!(*path, "" | "." | "./"))
+            {
+                project.read_with(cx, |project, cx| {
+                    super::low_cost_code_search_tool::check_project_path(project, path, cx)
+                })?;
+            }
             let external_target = if let Some(abs_path) = external_path {
                 let requested_path = input.path.as_deref().unwrap();
                 let fs = project.read_with(cx, |project, _| project.fs().clone());
@@ -356,6 +471,8 @@ impl AgentTool for GrepTool {
                 pattern: input.pattern.clone(),
                 fixed_strings: input.literal,
                 ignore_case: input.ignore_case,
+                before_context,
+                after_context,
                 globs: input.glob.iter().cloned().collect(),
                 hidden: true,
                 output_mode: match input.output_mode {
@@ -368,6 +485,7 @@ impl AgentTool for GrepTool {
                 ..SearchRequest::default()
             };
             let executor = cx.background_executor().clone();
+            let rank_matches = ranking.is_some();
             let run_search = {
                 let executor = executor.clone();
                 let cancel = cancel.0.clone();
@@ -382,55 +500,78 @@ impl AgentTool for GrepTool {
                                 let _ = loaded.recv().await;
                             }
                         }
-                        search_targets(&targets, request, &cancel)
+                        search_targets(&targets, request, rank_matches, &cancel)
                     })
                 }
             };
             let ranked_limit = input.limit().min(MAX_RANKED_CHUNKS) as usize;
-            let search = {
+            let results = {
                 let cancel = cancel.0.clone();
-                async move {
+                let search = async {
                     if let Some(query) = ranking {
-                        let results = run_search(SearchRequest {
+                        let mut results = run_search(SearchRequest {
                             offset: 0,
                             limit: MAX_RANKED_LINES,
                             ..request.clone()
                         })
                         .await?;
-                        if results.matched_lines() > MAX_UNRANKED_LINES {
-                            let model = cx.update(embedding_model).await.map_err(|error| {
+                        let matched_lines = results.matched_lines();
+                        if matched_lines == 0 {
+                            return Ok(results);
+                        }
+                        // Decide before pagination so every offset uses the same unit (lines or chunks).
+                        let model = if matched_lines <= MAX_UNRANKED_LINES {
+                            None
+                        } else {
+                            Some(cx.update(embedding_model).await.map_err(|error| {
                                 anyhow::anyhow!("Failed to load the ranking model: {error:#}")
-                            })?;
-                            return executor
-                                .spawn(async move {
-                                    rank_results(
+                            })?)
+                        };
+                        let reads = self.thread.upgrade().map_or_else(HashMap::default, |thread| {
+                            thread.read_with(cx, FileReads::in_context)
+                        });
+                        let fs = project.read_with(cx, |project, _| project.fs().clone());
+                        return executor
+                            .spawn(async move {
+                                if let Some(model) = model {
+                                    results = rank_results(
                                         results,
                                         &model,
                                         &query,
                                         &request,
                                         ranked_limit,
                                         &cancel,
-                                    )
-                                })
-                                .await;
-                        }
-                        if request.offset == 0 && results.matched_lines() <= request.limit {
-                            return Ok(results);
-                        }
+                                        &reads,
+                                    )?;
+                                } else {
+                                    if request.offset > 0 || matched_lines > request.limit {
+                                        results.select_line_page(&request, matched_lines);
+                                    }
+                                    results.add_snippet_ranges(&query, &cancel, &reads)?;
+                                }
+                                results.verify_read_times(fs.as_ref()).await;
+                                Ok(results)
+                            })
+                            .await;
                     }
                     run_search(request).await
-                }
-            };
-            let mut search = std::pin::pin!(search.fuse());
-            let results = futures::select! {
-                results = search => results.map_err(|error| format!("{error:#}"))?,
-                _ = event_stream.cancelled_by_user().fuse() => {
-                    return Err("Search cancelled by user".to_string());
+                };
+                let mut search = std::pin::pin!(search.fuse());
+                futures::select! {
+                    results = search => results.map_err(|error| format!("{error:#}"))?,
+                    _ = event_stream.cancelled_by_user().fuse() => {
+                        return Err("Search cancelled by user".to_string());
+                    }
                 }
             };
             drop(cancel);
 
-            let mut output = render_results(&results, &input);
+            let (mut output, status) = render_results(&results, &input, after_context);
+            if event_stream.project_only && let Some(thread) = self.thread.upgrade() {
+                thread.update(cx, |thread, _| {
+                    thread.context_search_greps.record(&input, &results, status);
+                });
+            }
             if restrict_external_files {
                 let notice = "\n\n[External directory search excludes files matching read_file deny or unapproved confirm rules.]";
                 output.text.push_str(notice);
@@ -583,9 +724,44 @@ struct TargetResults {
     root_name: String,
     abs_path: PathBuf,
     files: Vec<FileResult>,
-    /// The matching lines of the chunk each line of the only file represents, when ranked results
-    /// give every file its own target. Empty for unranked results.
-    chunk_lines: Vec<Vec<usize>>,
+    snippets: Vec<Snippet>,
+}
+
+struct Snippet {
+    file_index: usize,
+    match_index: usize,
+    ranked_end: Option<usize>,
+    note: Option<String>,
+    // Only compact notes whose other hits are all representatives on the complete page.
+    visible_range: Option<ReadRange>,
+    read_hint: Option<ReadHint>,
+}
+
+impl TargetResults {
+    fn snippet(&self, file_index: usize, line_index: usize) -> Option<&Snippet> {
+        self.snippets.iter().find(|snippet| {
+            snippet.file_index == file_index && snippet.match_index == line_index
+        })
+    }
+
+    fn matched_file<'a>(&self, file: &'a FileResult) -> MatchedFile<'a> {
+        let (lines, spans) = file
+            .lines
+            .iter()
+            .filter(|line| line.is_match)
+            .map(|line| (line.line_number, line.first_match))
+            .unzip();
+        MatchedFile {
+            source: match file.source.as_deref() {
+                Some(text) => MatchSource::Text(text),
+                None => MatchSource::Reload(tgrep::read_search_source),
+            },
+            relative_path: file.path.clone(),
+            absolute_path: self.abs_path.join(&file.path),
+            lines,
+            spans,
+        }
+    }
 }
 
 struct SearchResults {
@@ -599,12 +775,97 @@ struct RankedFrom {
     lines: usize,
     files: usize,
     chunks: usize,
-    /// Chunks far less relevant than the best one, left out of every page.
-    omitted: usize,
     limit_reached: bool,
 }
 
 impl SearchResults {
+    fn select_line_page(&mut self, request: &SearchRequest, matched_lines: usize) {
+        let mut skip = request.offset;
+        let mut remaining = request.limit;
+        self.limit_reached = matched_lines > skip.saturating_add(remaining);
+        for target in &mut self.targets {
+            target.files.retain_mut(|file| {
+                let skipped = skip.min(file.matched_lines);
+                skip -= skipped;
+                let keep = remaining.min(file.matched_lines - skipped);
+                if keep == 0 {
+                    return false;
+                }
+                remaining -= keep;
+                tgrep::select_matches(file, skipped, keep, request);
+                true
+            });
+        }
+    }
+
+    async fn verify_read_times(&mut self, fs: &dyn fs::Fs) {
+        let mut versions = HashMap::default();
+        for target in &mut self.targets {
+            for snippet in &mut target.snippets {
+                let Some(hint) = &snippet.read_hint else {
+                    continue;
+                };
+                let Some(file) = target.files.get(snippet.file_index) else {
+                    snippet.read_hint = None;
+                    continue;
+                };
+                let path = target.abs_path.join(&file.path);
+                let current = if let Some(version) = versions.get(&path) {
+                    *version
+                } else {
+                    let version = match fs.metadata(&path).await {
+                        Ok(metadata) => metadata.map(|metadata| metadata.mtime),
+                        Err(error) => {
+                            log::debug!("Cannot verify prior read of {}: {error}", path.display());
+                            None
+                        }
+                    };
+                    versions.insert(path, version);
+                    version
+                };
+                if current != Some(hint.mtime) {
+                    snippet.read_hint = None;
+                }
+            }
+        }
+    }
+
+    fn add_snippet_ranges(
+        &mut self,
+        query: &str,
+        cancel: &AtomicBool,
+        reads: &HashMap<PathBuf, FileReads>,
+    ) -> Result<()> {
+        for target in &mut self.targets {
+            for (file_index, file) in target.files.iter().enumerate() {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "search cancelled");
+                let matched = target.matched_file(file);
+                let mut shown_ranges = Vec::new();
+                for (line, range) in matched.snippet_ranges(query)? {
+                    let bounds = range.bounds();
+                    if shown_ranges.contains(bounds) {
+                        continue;
+                    }
+                    shown_ranges.push(bounds.clone());
+                    let match_index = file.lines.partition_point(|row| row.line_number < line);
+                    let (note, read_hint) =
+                        chunk_note(bounds, std::iter::empty(), &file.lines, || {
+                            reads.get(&matched.absolute_path)?.read_hint(file, bounds)
+                        });
+                    target.snippets.push(Snippet {
+                        file_index,
+                        match_index,
+                        ranked_end: None,
+                        visible_range: note.as_ref().map(|_| range),
+                        note,
+                        read_hint,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn matched_lines(&self) -> usize {
         self.targets
             .iter()
@@ -618,8 +879,12 @@ impl SearchResults {
 fn search_targets(
     targets: &[SearchTarget],
     mut request: SearchRequest,
+    rank_matches: bool,
     cancel: &AtomicBool,
 ) -> Result<SearchResults> {
+    if rank_matches {
+        request.source_budget = Some(Arc::new(AtomicUsize::new(MAX_SOURCE_BYTES)));
+    }
     let limit = request.limit;
     let mut entries = 0;
     let mut results = Vec::new();
@@ -627,11 +892,19 @@ fn search_targets(
     for target in targets {
         request.scope = target.scope.clone();
         request.limit = limit - entries;
-        let output = target.index.search(
+        let mut output = target.index.search(
             &request,
             &|rel_path: &str| target.is_excluded(rel_path),
             cancel,
         )?;
+        // The syntax lookup and long-line crop must point at the same occurrence.
+        if rank_matches {
+            for line in output.files.iter_mut().flat_map(|file| &mut file.lines) {
+                if line.is_match {
+                    line.first_match = line.ranking_span(&request.pattern);
+                }
+            }
+        }
         request.offset -= output.skipped_entries;
         entries += match request.output_mode {
             SearchOutputMode::Content => output
@@ -645,7 +918,7 @@ fn search_targets(
             root_name: target.root_name.clone(),
             abs_path: target.abs_path.clone(),
             files: output.files,
-            chunk_lines: Vec::new(),
+            snippets: Vec::new(),
         });
         if output.limit_reached {
             limit_reached = true;
@@ -659,8 +932,7 @@ fn search_targets(
     })
 }
 
-/// Only adjacent chunks may share a header: byte-limited output must be a
-/// prefix of the ranked page for `nextOffset` to resume at the right chunk.
+/// Keep rank order until the byte cutoff so `nextOffset` resumes at the first omitted chunk.
 fn rank_results(
     results: SearchResults,
     embedder: &StaticEmbedder,
@@ -668,6 +940,7 @@ fn rank_results(
     request: &SearchRequest,
     limit: usize,
     cancel: &AtomicBool,
+    reads: &HashMap<PathBuf, FileReads>,
 ) -> Result<SearchResults> {
     let offset = request.offset;
     let files = results
@@ -677,71 +950,124 @@ fn rank_results(
         .collect::<Vec<_>>();
     let matched = files
         .iter()
-        .map(|(target, file)| {
-            let (lines, spans) = file
+        .map(|(target, file)| target.matched_file(file))
+        .collect::<Vec<_>>();
+    let ranked = rank_chunks(
+        embedder,
+        query,
+        &matched,
+        offset..offset.saturating_add(limit),
+        cancel,
+    )?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "search cancelled");
+    let page = &ranked.chunks;
+    let context_range = |line: usize| {
+        line.saturating_sub(request.before_context)..=line.saturating_add(request.after_context)
+    };
+    let mut targets = Vec::new();
+    let mut shown_ranges = Vec::new();
+    for group in page.chunk_by(|left, right| left.file == right.file) {
+        let Some((target, file)) = group.first().and_then(|chunk| files.get(chunk.file)) else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        let mut snippets = Vec::with_capacity(group.len());
+        for chunk in group {
+            let first_row = lines.len();
+            let context = context_range(chunk.line);
+            let first = file
+                .lines
+                .partition_point(|line| line.line_number < *context.start());
+            for line in file
                 .lines
                 .iter()
-                .filter(|line| line.is_match)
-                .map(|line| (line.line_number, line.ranking_span(&request.pattern)))
-                .unzip();
-            MatchedFile {
-                relative_path: file.path.clone(),
-                absolute_path: target.abs_path.join(&file.path),
-                lines,
-                spans,
+                .skip(first)
+                .take_while(|line| line.line_number <= *context.end())
+            {
+                let is_match = line.line_number == chunk.line;
+                // Assign overlaps to the nearest representative, even if the file recurs later in rank order.
+                if !is_match
+                    && page
+                        .iter()
+                        .filter(|other| {
+                            other.file == chunk.file
+                                && context_range(other.line).contains(&line.line_number)
+                        })
+                        .min_by_key(|other| other.line.abs_diff(line.line_number))
+                        .is_some_and(|nearest| nearest.line != chunk.line)
+                {
+                    continue;
+                }
+                lines.push(ResultLine {
+                    is_match,
+                    ..line.clone()
+                });
             }
-        })
-        .collect::<Vec<_>>();
-    let ranked = rank_chunks(embedder, query, &matched, cancel)?;
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "search cancelled");
-    let mut page = Vec::<(usize, Vec<ResultLine>, Vec<Vec<usize>>)>::new();
-    for chunk in ranked.chunks.iter().skip(offset).take(limit) {
-        let Some((_, file)) = files.get(chunk.file) else {
-            continue;
-        };
-        let Some(line) = file
-            .lines
-            .iter()
-            .find(|line| line.line_number == chunk.line)
-        else {
-            continue;
-        };
-        match page
-            .last_mut()
-            .filter(|(position, _, _)| *position == chunk.file)
-        {
-            Some((_, lines, chunk_lines)) => {
-                lines.push(line.clone());
-                chunk_lines.push(chunk.lines.clone());
-            }
-            None => page.push((chunk.file, vec![line.clone()], vec![chunk.lines.clone()])),
+            let displayed = &lines[first_row..];
+            let match_index =
+                first_row + displayed.partition_point(|line| line.line_number < chunk.line);
+            let (note, visible_range, read_hint) = if let Some(scope) = &chunk.read_range
+                && !shown_ranges.contains(&(chunk.file, scope.bounds()))
+            {
+                let range = scope.bounds();
+                shown_ranges.push((chunk.file, range));
+                let first = file
+                    .lines
+                    .partition_point(|line| line.line_number < *range.start());
+                let others = file.lines[first..]
+                    .iter()
+                    .take_while(|line| line.line_number <= *range.end())
+                    .filter(|line| line.is_match && line.line_number != chunk.line)
+                    .map(|line| line.line_number);
+                let all_visible = others.clone().all(|number| {
+                    page.iter()
+                        .any(|other| other.file == chunk.file && other.line == number)
+                });
+                let (note, read_hint) = chunk_note(range, others, displayed, || {
+                    let path = &matched.get(chunk.file)?.absolute_path;
+                    reads.get(path)?.read_hint(file, range)
+                });
+                let visible_range = (all_visible && note.is_some()).then(|| scope.clone());
+                (note, visible_range, read_hint)
+            } else if chunk.read_range.is_none() {
+                let others = chunk
+                    .lines
+                    .iter()
+                    .copied()
+                    .filter(|line| *line != chunk.line);
+                (format_chunk_note(None, others), None, None)
+            } else {
+                (None, None, None)
+            };
+            snippets.push(Snippet {
+                file_index: 0,
+                match_index,
+                ranked_end: Some(lines.len()),
+                note,
+                visible_range,
+                read_hint,
+            });
         }
+        targets.push(TargetResults {
+            root_name: target.root_name.clone(),
+            abs_path: target.abs_path.clone(),
+            files: vec![FileResult {
+                path: file.path.clone(),
+                source: None,
+                matched_lines: group.len(),
+                lines,
+                first_match_line: file.first_match_line,
+            }],
+            snippets,
+        });
     }
-    let targets = page
-        .into_iter()
-        .filter_map(|(position, lines, chunk_lines)| {
-            let (target, file) = files.get(position)?;
-            Some(TargetResults {
-                root_name: target.root_name.clone(),
-                abs_path: target.abs_path.clone(),
-                files: vec![FileResult {
-                    path: file.path.clone(),
-                    matched_lines: lines.len(),
-                    lines,
-                    first_match_line: file.first_match_line,
-                }],
-                chunk_lines,
-            })
-        })
-        .collect();
     Ok(SearchResults {
         targets,
-        limit_reached: offset.saturating_add(limit) < ranked.chunks.len(),
+        limit_reached: ranked.has_more,
         ranked_from: Some(RankedFrom {
             lines: results.matched_lines(),
             files: files.len(),
             chunks: ranked.total,
-            omitted: ranked.total - ranked.chunks.len(),
             limit_reached: results.limit_reached,
         }),
     })
@@ -760,20 +1086,256 @@ struct RenderStatus {
     lines_truncated: bool,
 }
 
+#[derive(Default)]
+struct GrepHistoryEntry {
+    query: String,
+    covered: usize,
+    complete: bool,
+    ranked: bool,
+    hits: Vec<HistoryHit>,
+}
+
+struct HistoryHit {
+    location: String,
+    preview: Option<(String, usize, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct GrepHistory {
+    entries: Vec<GrepHistoryEntry>,
+    omitted: bool,
+}
+
+impl GrepHistory {
+    const MAX_BYTES: usize = 1024;
+    const OMITTED: &'static str = "\n[Some queries omitted]";
+    const ENTRY_OVERHEAD: usize = "\n [no matches]".len();
+
+    fn record(&mut self, input: &GrepToolInput, results: &SearchResults, status: RenderStatus) {
+        // Quote model-supplied fields so even multiline regexes stay on a single line.
+        let mut query = format!("{:?}", input.pattern);
+        if results.ranked_from.is_some()
+            && let Some(rank_by) = input.ranking_query()
+        {
+            query.push_str(&format!(" rankBy={rank_by:?}"));
+        }
+        if let Some(path) = input.path.as_deref()
+            && !matches!(path, "" | "." | "./")
+        {
+            query.push_str(&format!(" path={path:?}"));
+        }
+        if let Some(glob) = &input.glob {
+            query.push_str(&format!(" glob={glob:?}"));
+        }
+        if input.literal {
+            query.push_str(" literal");
+        }
+        if input.ignore_case {
+            query.push_str(" ignoreCase");
+        }
+        query.push_str(match input.output_mode {
+            GrepOutputMode::Content => "",
+            GrepOutputMode::FilesWithMatches => " files_with_matches",
+            GrepOutputMode::Count => " count",
+        });
+        let mut reserved = Self::OMITTED.len();
+        for entry in &mut self.entries {
+            if entry.query == query {
+                entry.include_page(input, results, status);
+                return;
+            }
+            reserved += entry.query.len() + Self::ENTRY_OVERHEAD;
+        }
+        if reserved + query.len() + Self::ENTRY_OVERHEAD > Self::MAX_BYTES {
+            self.omitted = true;
+            return;
+        }
+        let mut entry = GrepHistoryEntry {
+            query,
+            ..Default::default()
+        };
+        entry.include_page(input, results, status);
+        self.entries.push(entry);
+    }
+
+    pub(crate) fn render(&self, read_ranges: &HashMap<String, Vec<[usize; 2]>>) -> String {
+        // Keep search coverage even when locations or previews don't fit.
+        let mut remaining = Self::MAX_BYTES - Self::OMITTED.len();
+        let mut omitted = self.omitted;
+        let mut rows = Vec::new();
+        for entry in &self.entries {
+            let status = if entry.ranked {
+                "ranked"
+            } else if !entry.complete {
+                "partial"
+            } else if entry.covered == 0 {
+                "no matches"
+            } else {
+                "complete"
+            };
+            let mut header = format!("\n{} [{status}", entry.query);
+            if !entry.complete && entry.covered > 0 {
+                header.push_str(&format!(", nextOffset={}", entry.covered));
+            }
+            let mut reserved = header.len() + 1;
+            if entry.covered > 0 {
+                reserved += format!(", {0}/{0} shown", entry.covered).len();
+            }
+            if reserved > remaining {
+                omitted = true;
+                continue;
+            }
+            remaining -= reserved;
+            rows.push((entry, header));
+        }
+
+        let mut history = String::new();
+        let mut previews = Vec::new();
+        for (entry, header) in rows {
+            let mut locations = String::new();
+            let mut shown = 0;
+            for hit in &entry.hits {
+                if hit.location.len() > remaining {
+                    break;
+                }
+                remaining -= hit.location.len();
+                locations.push_str(&hit.location);
+                shown += 1;
+                if let Some(preview) = &hit.preview {
+                    previews.push(preview);
+                }
+            }
+            history.push_str(&header);
+            if shown < entry.covered {
+                history.push_str(&format!(", {shown}/{} shown", entry.covered));
+            }
+            history.push(']');
+            history.push_str(&locations);
+        }
+        if omitted {
+            history.push_str(Self::OMITTED);
+        }
+        let mut seen = HashSet::default();
+        for (path, line, text) in previews {
+            if read_ranges.get(path).is_some_and(|ranges| {
+                ranges.iter().any(|[start, end]| start <= line && line <= end)
+            }) || !seen.insert((path, line)) {
+                continue;
+            }
+            let preview = format!("\n  {}:{line}: {text}", path.escape_debug());
+            if history.len() + preview.len() <= Self::MAX_BYTES {
+                history.push_str(&preview);
+            }
+        }
+        debug_assert!(history.len() <= Self::MAX_BYTES && !history.contains("\n\n"));
+        history
+    }
+}
+
+impl GrepHistoryEntry {
+    fn include_page(
+        &mut self,
+        input: &GrepToolInput,
+        results: &SearchResults,
+        status: RenderStatus,
+    ) {
+        // Even the final ranked page can omit low-scoring matches.
+        self.ranked |= results.ranked_from.is_some();
+        if input.offset > self.covered || self.complete {
+            return;
+        }
+        let skip = self.covered - input.offset;
+        let end = input.offset.saturating_add(status.shown_entries);
+        self.complete = end >= self.covered && !results.limit_reached && !status.output_full;
+        if self.hits.len() == self.covered {
+            let mut remaining = GrepHistory::MAX_BYTES
+                - self.hits.iter().map(|hit| hit.location.len()).sum::<usize>();
+            let mut last_file = None;
+            let separator = if input.output_mode == GrepOutputMode::Count {
+                '='
+            } else {
+                ':'
+            };
+            for (root, path, value, text) in results
+                .history_hits(input.output_mode)
+                .take(status.shown_entries)
+                .skip(skip)
+            {
+                let location = if last_file == Some((root, path)) {
+                    format!(",{value}")
+                } else {
+                    format!(
+                        " {}/{}{separator}{value}",
+                        root.escape_debug(),
+                        path.escape_debug()
+                    )
+                };
+                if location.len() > remaining {
+                    break;
+                }
+                remaining -= location.len();
+                let preview = text
+                    .filter(|text| {
+                        text.len() <= GrepHistory::MAX_BYTES && !text.contains(['\n', '\r'])
+                    })
+                    .map(|text| (format!("{root}/{path}"), value, text.to_owned()));
+                self.hits.push(HistoryHit { location, preview });
+                last_file = Some((root, path));
+            }
+        }
+        self.covered = self.covered.max(end);
+    }
+}
+
+impl SearchResults {
+    fn history_hits(
+        &self,
+        mode: GrepOutputMode,
+    ) -> impl Iterator<Item = (&str, &str, usize, Option<&str>)> {
+        self.targets.iter().flat_map(move |target| {
+            target.files.iter().flat_map(move |file| {
+                let summary = match mode {
+                    GrepOutputMode::Content => None,
+                    GrepOutputMode::FilesWithMatches => Some(file.first_match_line),
+                    GrepOutputMode::Count => Some(file.matched_lines),
+                };
+                let matches = file
+                    .lines
+                    .iter()
+                    .filter(move |line| summary.is_none() && line.is_match)
+                    .map(|line| (line.line_number, Some(line.text.as_str())));
+                summary
+                    .into_iter()
+                    .map(|value| (value, None))
+                    .chain(matches)
+                    .map(move |(value, text)| {
+                        (target.root_name.as_str(), file.path.as_str(), value, text)
+                    })
+            })
+        })
+    }
+}
+
 struct SelectedFile<'a> {
     target: &'a TargetResults,
+    file_index: usize,
     file: &'a FileResult,
+    show_header: bool,
     lines: Vec<usize>,
 }
 
-fn render_results(results: &SearchResults, input: &GrepToolInput) -> RenderedResults {
+fn render_results(
+    results: &SearchResults,
+    input: &GrepToolInput,
+    after_context: usize,
+) -> (RenderedResults, RenderStatus) {
     let mut output = RenderedResults {
         text: String::new(),
         content: Vec::new(),
         locations: Vec::new(),
     };
     let status = if input.output_mode == GrepOutputMode::Content {
-        render_content_results(results, &mut output)
+        render_content_results(results, after_context, &mut output)
     } else {
         let mut status = RenderStatus::default();
         'targets: for target in &results.targets {
@@ -812,6 +1374,15 @@ fn render_results(results: &SearchResults, input: &GrepToolInput) -> RenderedRes
             "No matches found".into()
         };
     } else {
+        if status.output_full {
+            notices.push(if input.output_mode == GrepOutputMode::Content {
+                "64 KiB content budget reached".to_string()
+            } else {
+                "1MB limit reached".to_string()
+            });
+        }
+        let next_offset = (results.limit_reached || status.output_full)
+            .then(|| input.offset + status.shown_entries);
         if let Some(ranked_from) = &results.ranked_from {
             let file_unit = if ranked_from.files == 1 {
                 "file"
@@ -819,38 +1390,23 @@ fn render_results(results: &SearchResults, input: &GrepToolInput) -> RenderedRes
                 "files"
             };
             notices.push(format!(
-                "Ranked by relevance to rankBy, one matching line per chunk, from {} matching lines in {} code chunks of {} {file_unit}",
-                ranked_from.lines, ranked_from.chunks, ranked_from.files
+                "Ranked: {}/{} chunks, {} matches, {} {file_unit}",
+                status.shown_entries, ranked_from.chunks, ranked_from.lines, ranked_from.files
             ));
-            if ranked_from.omitted > 0 {
-                notices.push(format!(
-                    "{} code chunks far less relevant than the best one were omitted",
-                    ranked_from.omitted
-                ));
-            }
-            notices.push("Omit rankBy to see every match".to_string());
             if ranked_from.limit_reached {
-                notices.push(format!(
-                    "Only the first {MAX_RANKED_LINES} matching lines were ranked; narrow path, glob or pattern to cover the rest"
-                ));
+                notices.push(format!("Only first {MAX_RANKED_LINES} matches ranked"));
             }
-        }
-        if status.output_full {
-            notices.push(if input.output_mode == GrepOutputMode::Content {
-                "64 KiB content budget reached".to_string()
-            } else {
-                "1MB limit reached".to_string()
-            });
-        } else if results.limit_reached {
-            let unit = match input.output_mode {
-                GrepOutputMode::Content if results.ranked_from.is_some() => "code chunks",
-                GrepOutputMode::Content => "matching lines",
-                GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => "files",
-            };
-            notices.push(format!("{} {unit} shown", status.shown_entries));
-        }
-        if results.limit_reached || status.output_full {
-            let next_offset = input.offset + status.shown_entries;
+            if let Some(next_offset) = next_offset {
+                notices.push(format!("nextOffset={next_offset}"));
+            }
+        } else if let Some(next_offset) = next_offset {
+            if !status.output_full {
+                let unit = match input.output_mode {
+                    GrepOutputMode::Content => "matching lines",
+                    GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => "files",
+                };
+                notices.push(format!("{} {unit} shown", status.shown_entries));
+            }
             notices.push(format!(
                 "More results; nextOffset={next_offset}. Keep other search parameters unchanged"
             ));
@@ -859,6 +1415,9 @@ fn render_results(results: &SearchResults, input: &GrepToolInput) -> RenderedRes
             notices.push(format!(
                 "Long lines cropped to {MAX_LINE_CHARS} chars; use read_file for full lines"
             ));
+        }
+        if results.ranked_from.is_some() {
+            notices.push("Omit rankBy for all.".to_string());
         }
     }
     if !notices.is_empty() {
@@ -879,21 +1438,87 @@ fn render_results(results: &SearchResults, input: &GrepToolInput) -> RenderedRes
                 acp::TextContent::new(output.text.clone()),
             )));
     }
-    output
+    (output, status)
 }
 
-fn render_content_results(results: &SearchResults, output: &mut RenderedResults) -> RenderStatus {
+fn compact_read_ranges(results: &SearchResults) -> HashMap<PathBuf, Vec<&RangeInclusive<usize>>> {
+    let mut files = HashMap::default();
+    for target in &results.targets {
+        if target.snippets.is_empty() {
+            continue;
+        }
+        for (index, file) in target.files.iter().enumerate() {
+            let (hits, ranges) = files
+                .entry(target.abs_path.join(&file.path))
+                .or_insert_with(|| (Vec::new(), Vec::new()));
+            for line in &file.lines {
+                if line.is_match {
+                    hits.push(line.line_number);
+                }
+            }
+            for snippet in &target.snippets {
+                if snippet.file_index == index
+                    && let Some(range) = &snippet.visible_range
+                {
+                    ranges.push((range, snippet.read_hint.is_some()));
+                }
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|(path, (mut hits, mut ranges))| {
+            // A local hit must not displace the guards or handlers of a complete scope.
+            ranges.sort_by_key(|(scope, _)| {
+                let bounds = scope.bounds();
+                (
+                    matches!(scope, ReadRange::Local(_)),
+                    bounds.end().saturating_sub(*bounds.start()),
+                )
+            });
+            let mut kept: Vec<&RangeInclusive<usize>> = Vec::new();
+            for (scope, has_hint) in ranges {
+                let range = scope.bounds();
+                if has_hint || hits.iter().any(|line| range.contains(line)) {
+                    kept.push(range);
+                    hits.retain(|line| !range.contains(line));
+                }
+            }
+            (path, kept)
+        })
+        .collect()
+}
+
+fn render_content_results(
+    results: &SearchResults,
+    after_context: usize,
+    output: &mut RenderedResults,
+) -> RenderStatus {
     let mut status = RenderStatus::default();
     let mut remaining = MAX_CONTENT_OUTPUT_BYTES - CONTENT_NOTICE_BYTES;
-    let mut selected_files = Vec::new();
+    let mut selected_files: Vec<SelectedFile<'_>> = Vec::new();
 
     'targets: for target in &results.targets {
-        for file in &target.files {
-            let display_path = format!("{}/{}", target.root_name, file.path);
-            let header_bytes = display_path.len() + if selected_files.is_empty() { 0 } else { 2 };
+        for (file_index, file) in target.files.iter().enumerate() {
+            // Only ranked pages can revisit a file, and they contain at most MAX_RANKED_CHUNKS runs.
+            let previous = if results.ranked_from.is_some() {
+                selected_files.iter().rposition(|selected| {
+                    selected.target.abs_path == target.abs_path && selected.file.path == file.path
+                })
+            } else {
+                None
+            };
+            let header_bytes = if previous.is_some() {
+                0
+            } else {
+                let separator = if selected_files.is_empty() { 0 } else { 2 };
+                target.root_name.len() + 1 + file.path.len() + separator
+            };
             let mut selected = SelectedFile {
                 target,
+                file_index,
                 file,
+                show_header: previous.is_none(),
                 lines: Vec::new(),
             };
             for (index, line) in file
@@ -902,24 +1527,42 @@ fn render_content_results(results: &SearchResults, output: &mut RenderedResults)
                 .enumerate()
                 .filter(|(_, line)| line.is_match)
             {
-                let needed = 1
-                    + content_line_bytes(line)
-                    + chunk_note(target, index).map_or(0, |note| 1 + note.len())
-                    + if selected.lines.is_empty() {
-                        header_bytes
-                    } else {
-                        0
-                    };
+                // Commit a match and its context together so a byte cutoff never leaves orphan rows.
+                let start = selected.lines.len();
+                // Ranked context is already assigned to the nearest representative, not the first.
+                let snippet = target.snippet(file_index, index);
+                let end = if let Some(end) = snippet.and_then(|snippet| snippet.ranked_end) {
+                    end
+                } else {
+                    let mut end = index + 1;
+                    while let Some(next) = file.lines.get(end)
+                        && !next.is_match
+                        && next.line_number > line.line_number
+                        && next.line_number <= line.line_number + after_context
+                    {
+                        end += 1;
+                    }
+                    end
+                };
+                let needed = file.lines[start..end]
+                    .iter()
+                    .map(|line| 1 + content_line_bytes(line))
+                    .sum::<usize>()
+                    + snippet
+                        .and_then(|snippet| snippet.note.as_ref())
+                        .map_or(0, |note| 1 + note.len())
+                    + if start == 0 { header_bytes } else { 0 };
                 if needed > remaining {
                     status.output_full = true;
                     break;
                 }
                 remaining -= needed;
-                selected.lines.push(index);
+                selected.lines.extend(start..end);
                 status.shown_entries += 1;
             }
             if !selected.lines.is_empty() {
-                selected_files.push(selected);
+                let insert_at = previous.map_or(selected_files.len(), |index| index + 1);
+                selected_files.insert(insert_at, selected);
             }
             if status.output_full {
                 break 'targets;
@@ -927,13 +1570,18 @@ fn render_content_results(results: &SearchResults, output: &mut RenderedResults)
         }
     }
 
+    // A byte-limited prefix may omit a representative we would otherwise rely on.
+    let compact = (!status.output_full).then(|| compact_read_ranges(results));
     for selected in selected_files {
         let display_path = format!("{}/{}", selected.target.root_name, selected.file.path);
         let abs_path = selected.target.abs_path.join(&selected.file.path);
-        if !output.text.is_empty() {
-            output.text.push_str("\n\n");
+        let kept_ranges = compact.as_ref().and_then(|files| files.get(&abs_path));
+        if selected.show_header {
+            if !output.text.is_empty() {
+                output.text.push_str("\n\n");
+            }
+            output.text.push_str(&display_path);
         }
-        output.text.push_str(&display_path);
         for block in selected.lines.chunk_by(|left, right| {
             selected.file.lines[*left].line_number + 1 == selected.file.lines[*right].line_number
         }) {
@@ -942,12 +1590,33 @@ fn render_content_results(results: &SearchResults, output: &mut RenderedResults)
                 let line = &selected.file.lines[index];
                 let (line_text, truncated) = truncate_line(&line.text, line.first_match);
                 status.lines_truncated |= truncated;
+                let separator = if line.is_match { ':' } else { '-' };
                 output
                     .text
-                    .push_str(&format!("\n{}: {line_text}", line.line_number));
-                if let Some(note) = chunk_note(selected.target, index) {
-                    output.text.push('\n');
-                    output.text.push_str(&note);
+                    .push_str(&format!("\n{}{separator} {line_text}", line.line_number));
+                if let Some(snippet) = selected.target.snippet(selected.file_index, index)
+                    && let Some(note) = &snippet.note
+                {
+                    if let (Some(scope), Some(kept)) = (&snippet.visible_range, kept_ranges) {
+                        let range = scope.bounds();
+                        if kept.contains(&range) {
+                            output.text.push_str(&format!(
+                                "\n{GREP_CHUNK_NOTE_PREFIX}L{}-{})",
+                                range.start(),
+                                range.end()
+                            ));
+                        }
+                    } else {
+                        output.text.push('\n');
+                        output.text.push_str(note);
+                    }
+                    // Spend only leftover bytes so hints never displace matches or change pagination.
+                    if let Some(hint) = &snippet.read_hint
+                        && remaining >= hint.text.len()
+                    {
+                        output.text.push_str(&hint.text);
+                        remaining -= hint.text.len();
+                    }
                 }
                 snippet.push_str(&line_text);
                 snippet.push('\n');
@@ -973,14 +1642,58 @@ fn content_line_bytes(line: &ResultLine) -> usize {
     line.line_number.to_string().len() + 2 + text.len()
 }
 
-/// Notes the other matching lines of the chunk that a ranked line represents.
-fn chunk_note(target: &TargetResults, line_index: usize) -> Option<String> {
-    let lines = target.chunk_lines.get(line_index)?;
-    let (first, last) = (lines.first()?, lines.last()?);
-    let more = lines.len() - 1;
-    let unit = if more == 1 { "line" } else { "lines" };
-    (more > 0)
-        .then(|| format!("{GREP_CHUNK_NOTE_PREFIX}{more} more matching {unit} in L{first}-{last})"))
+fn chunk_note(
+    range: &RangeInclusive<usize>,
+    other_matches: impl Iterator<Item = usize> + Clone,
+    displayed: &[ResultLine],
+    read_hint: impl FnOnce() -> Option<ReadHint>,
+) -> (Option<String>, Option<ReadHint>) {
+    let fully_shown = displayed
+        .iter()
+        .filter(|line| range.contains(&line.line_number))
+        .filter(|line| line.text.chars().nth(MAX_LINE_CHARS).is_none())
+        .map(|line| line.line_number)
+        .eq(range.clone());
+    let bounds = (!fully_shown).then_some(range);
+    (
+        format_chunk_note(bounds, other_matches),
+        bounds.and_then(|_| read_hint()),
+    )
+}
+
+fn format_chunk_note(
+    bounds: Option<&RangeInclusive<usize>>,
+    other_matches: impl Iterator<Item = usize> + Clone,
+) -> Option<String> {
+    let more = other_matches.clone().count();
+    if bounds.is_none() && more == 0 {
+        return None;
+    }
+
+    let mut note = String::from(GREP_CHUNK_NOTE_PREFIX);
+    if let Some(range) = bounds {
+        note.push_str(&format!("L{}-{}", range.start(), range.end()));
+    }
+    if more > 0 {
+        if bounds.is_some() {
+            note.push_str(", ");
+        }
+        let unit = if more == 1 { "match" } else { "matches" };
+        let count = format!("+{more} {unit}");
+        // Give exact locations when they fit in the same byte budget as the count.
+        let start = note.len();
+        for line in other_matches {
+            note.push(if note.len() == start { '+' } else { ',' });
+            note.push_str(&format!("L{line}"));
+            if note.len() - start > count.len() {
+                note.truncate(start);
+                note.push_str(&count);
+                break;
+            }
+        }
+    }
+    note.push(')');
+    Some(note)
 }
 
 fn push_output_line(output: &mut String, line: &str, max_bytes: usize) -> bool {

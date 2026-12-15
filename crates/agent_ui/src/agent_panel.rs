@@ -10559,6 +10559,7 @@ mod tests {
             detailed_summary: None,
             request_token_usage: HashMap::default(),
             turn_token_usage: HashMap::default(),
+            turn_cost_usd: HashMap::default(),
             model: None,
             profile: None,
             subagent_context: None,

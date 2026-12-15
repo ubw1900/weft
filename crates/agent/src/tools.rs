@@ -10,6 +10,7 @@ mod edit_session;
 mod embedding_model;
 #[cfg(all(test, feature = "unit-eval"))]
 mod evals;
+mod low_cost_code_search_tool;
 mod fetch_tool;
 mod find_path_tool;
 mod find_references_tool;
@@ -74,6 +75,7 @@ pub use delete_path_tool::*;
 pub use diagnostics_tool::*;
 pub use edit_file_tool::*;
 pub use embedding_model::init_embedding_model;
+pub use low_cost_code_search_tool::*;
 pub use fetch_tool::*;
 pub use find_path_tool::*;
 pub use find_references_tool::*;
@@ -185,6 +187,7 @@ tools! {
     DeletePathTool,
     DiagnosticsTool,
     EditFileTool,
+    LowCostCodeSearchTool,
     FetchTool,
     FindPathTool,
     FindReferencesTool,
@@ -237,7 +240,7 @@ mod tests {
         let mut expected = ALL_TOOL_NAMES
             .iter()
             .copied()
-            .filter(|name| !matches!(*name, SpawnAgentTool::NAME | CreatePlanTool::NAME | CodeModeTool::NAME))
+            .filter(|name| !matches!(*name, SpawnAgentTool::NAME | CreatePlanTool::NAME | CodeModeTool::NAME | LowCostCodeSearchTool::NAME))
             .collect::<Vec<_>>();
         let mut actual = agent_settings::SUBAGENT_TOOL_NAMES.to_vec();
         expected.sort_unstable();

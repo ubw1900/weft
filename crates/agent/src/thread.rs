@@ -1,8 +1,8 @@
 use crate::{
-    AskUserTool, CodeModeTool, ContextServerRegistry, CreatePlanTool, DbLanguageModel, DbThread,
-    DeletePathTool,
+    AskUserTool, CodeModeTool, ContextServerRegistry, CreatePlanTool,
+    DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GoToDefinitionTool,
-    GrepTool, ListDirectoryTool, PlanModeReminderTemplate, ReadFileTool, RenameTool, SpawnAgentTool,
+    GrepTool, ListDirectoryTool, LowCostCodeSearchTool, PlanModeReminderTemplate, ReadFileTool, RenameTool, SpawnAgentTool,
     StoreChanges, SubagentTypeSummary, SystemPromptTemplate, Template, Templates, TerminalTool,
     ToolPermissionDecision, UpdateTodosTool, WebSearchTool, WriteFileTool,
     decide_permission_from_settings, mcp_mounted_tool_name,
@@ -38,8 +38,8 @@ use gpui::{
 
 use language_model::{
     CompletionIntent, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelId, LanguageModelImage, LanguageModelProviderId, LanguageModelRegistry,
-    LanguageModelRequest, LanguageModelRequestMessage, LanguageModelRequestTool,
+    LanguageModelCostInfo, LanguageModelId, LanguageModelImage, LanguageModelProviderId,
+    LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage, LanguageModelRequestTool,
     LanguageModelToolResult, LanguageModelToolResultContent, LanguageModelToolUse,
     LanguageModelToolUseId, MessageContent, ProviderErrorCategory, Role, SelectedModel, Speed,
     StopReason, TokenUsage,
@@ -96,8 +96,15 @@ pub(crate) fn provider_compatible_tool_name(tool_name: &str) -> String {
     sanitized
 }
 
+fn recorded_tool_name(name: &str) -> &str {
+    match name {
+        "fast_context_search" => LowCostCodeSearchTool::NAME,
+        name => name,
+    }
+}
+
 fn is_code_mode_child(name: &str) -> bool {
-    !matches!(name, CodeModeTool::NAME | AskUserTool::NAME | CreatePlanTool::NAME | SpawnAgentTool::NAME | UpdateTodosTool::NAME)
+    !matches!(name, CodeModeTool::NAME | AskUserTool::NAME | CreatePlanTool::NAME | SpawnAgentTool::NAME | LowCostCodeSearchTool::NAME | UpdateTodosTool::NAME)
 }
 
 /// Auto-compaction is only available for models whose context window is at least
@@ -158,6 +165,8 @@ pub struct SubagentTools {
     pub builtin: Vec<SharedString>,
     /// Whether it may use MCP tools.
     pub mcp: bool,
+    #[serde(default)]
+    pub project_only: bool,
 }
 
 /// How one run of a subagent ended.
@@ -1057,6 +1066,9 @@ pub trait SubagentHandle {
     /// The current number of entries in the thread.
     /// Useful for knowing where the next turn will begin
     fn num_entries(&self, cx: &App) -> usize;
+    fn grep_history(&self, _read_ranges: &HashMap<String, Vec<[usize; 2]>>, _cx: &App) -> String {
+        String::new()
+    }
     /// Runs a turn for a given message and returns both the response and the index of that output message.
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>>;
 }
@@ -1078,6 +1090,14 @@ pub trait ThreadEnvironment {
         model: Option<AgentModelId>,
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>>;
+
+    fn create_context_search(
+        &self,
+        _model: LanguageModel,
+        _cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
+        Err(anyhow!("当前环境不支持低成本代码检索"))
+    }
 
     fn resume_subagent(
         &self,
@@ -1545,6 +1565,9 @@ pub struct Thread {
     /// Usage of every request made while each user message was the latest one,
     /// so removing a turn also drops its usage from the conversation's stats.
     turn_token_usage: HashMap<ClientUserMessageId, TokenUsage>,
+    turn_cost_usd: HashMap<ClientUserMessageId, Option<f64>>,
+    /// Snapshot the price and prior turn subtotal so streaming updates replace this request's cost.
+    current_request_pricing: Option<(LanguageModelCostInfo, f64)>,
     /// The turn `current_request_token_usage` is accounted to.
     current_request_user_message_id: Option<ClientUserMessageId>,
     pub(crate) context_server_registry: Entity<ContextServerRegistry>,
@@ -1574,6 +1597,7 @@ pub struct Thread {
     pub(crate) action_log: Entity<ActionLog>,
     /// If this is a subagent thread, contains context about the parent
     subagent_context: Option<SubagentContext>,
+    pub(crate) context_search_greps: crate::GrepHistory,
     /// The user's unsent prompt text, persisted so it can be restored when reloading the thread.
     draft_prompt: Option<Vec<acp_v2::ContentBlock>>,
     ui_scroll_position: Option<gpui::ListOffset>,
@@ -1621,6 +1645,8 @@ impl Thread {
             allowed_tools: Some(SubagentTools {
                 builtin: subagent_type.tools.clone(),
                 mcp: subagent_type.mcp_tools,
+                project_only: subagent_type.is_builtin
+                    && subagent_type.name.as_ref() == LowCostCodeSearchTool::NAME,
             }),
             instructions: subagent_type.instructions.clone(),
         });
@@ -1702,6 +1728,8 @@ impl Thread {
             context_usage_messages_len: 0,
             current_request_token_usage: TokenUsage::default(),
             turn_token_usage: HashMap::default(),
+            turn_cost_usd: HashMap::default(),
+            current_request_pricing: None,
             current_request_user_message_id: None,
             context_server_registry,
             profile_id,
@@ -1720,6 +1748,7 @@ impl Thread {
             project,
             action_log,
             subagent_context: None,
+            context_search_greps: Default::default(),
             draft_prompt: None,
             ui_scroll_position: None,
             running_subagents: Vec::new(),
@@ -1757,6 +1786,15 @@ impl Thread {
             return;
         };
 
+        self.apply_subagent_model(model, selection);
+    }
+
+    pub(crate) fn apply_subagent_model(
+        &mut self,
+        model: LanguageModel,
+        selection: &LanguageModelSelection,
+    ) {
+        self.inherits_parent_model_settings = false;
         self.thinking_effort = selection.effort.clone();
         self.speed = selection.speed.filter(|speed| model.supports_speed(*speed));
         self.context_window = selection.context_window;
@@ -1856,7 +1894,8 @@ impl Thread {
 
         // Recorded tool calls use the model-facing name. Replay only reconstructs
         // UI state and never re-runs the command.
-        let tool = self.tools.get(tool_use.name.as_ref()).cloned().or_else(|| {
+        let name = recorded_tool_name(tool_use.name.as_ref());
+        let tool = self.tools.get(name).cloned().or_else(|| {
             self.context_server_registry
                 .read(cx)
                 .servers()
@@ -1943,8 +1982,12 @@ impl Thread {
     fn read_file_error_content(
         tool_result: &LanguageModelToolResult,
     ) -> Option<Vec<acp_v2::ToolCallContent>> {
-        (tool_result.is_error && tool_result.tool_name.as_ref() == ReadFileTool::NAME)
-            .then(|| vec![tool_result.text_contents().into()])
+        (tool_result.is_error
+            && matches!(
+                recorded_tool_name(tool_result.tool_name.as_ref()),
+                ReadFileTool::NAME | LowCostCodeSearchTool::NAME
+            ))
+        .then(|| vec![tool_result.text_contents().into()])
     }
 
     fn tool_result_content_for_replay(
@@ -1954,7 +1997,10 @@ impl Thread {
             .content
             .iter()
             .any(|part| matches!(part, LanguageModelToolResultContent::Image(_)));
-        if !has_image && tool_result.output.is_some() {
+        if !has_image
+            && tool_result.output.is_some()
+            && recorded_tool_name(tool_result.tool_name.as_ref()) != LowCostCodeSearchTool::NAME
+        {
             return Self::read_file_error_content(tool_result);
         }
 
@@ -2009,6 +2055,18 @@ impl Thread {
                 .and_then(|selection| registry.select_model(selection, cx))
         });
 
+        // Older conversations only saved the last selected model, not per-request prices.
+        let mut turn_cost_usd = db_thread.turn_cost_usd;
+        for (id, usage) in &db_thread.turn_token_usage {
+            if *usage != TokenUsage::default() && !turn_cost_usd.contains_key(id) {
+                let cost = resolved_saved_model
+                    .as_ref()
+                    .and_then(|model| model.cost_info.as_ref())
+                    .and_then(|price| price.estimate_cost_usd(*usage));
+                turn_cost_usd.insert(id.clone(), cost);
+            }
+        }
+
         let model = match (resolved_saved_model, saved_selection) {
             (Some(model), _) => ThreadModel::Ready(model),
             (None, Some(selection)) => ThreadModel::Unresolved(selection),
@@ -2055,6 +2113,8 @@ impl Thread {
             context_usage_messages_len,
             current_request_token_usage: TokenUsage::default(),
             turn_token_usage: db_thread.turn_token_usage,
+            turn_cost_usd,
+            current_request_pricing: None,
             current_request_user_message_id: None,
             context_server_registry,
             profile_id,
@@ -2075,6 +2135,7 @@ impl Thread {
             prompt_capabilities_tx,
             prompt_capabilities_rx,
             subagent_context: db_thread.subagent_context,
+            context_search_greps: Default::default(),
             draft_prompt: db_thread.draft_prompt,
             ui_scroll_position: db_thread.ui_scroll_position.map(|sp| gpui::ListOffset {
                 item_ix: sp.item_ix,
@@ -2098,6 +2159,7 @@ impl Thread {
             detailed_summary: self.summary.clone(),
             request_token_usage: self.request_token_usage.clone(),
             turn_token_usage: self.turn_token_usage.clone(),
+            turn_cost_usd: self.turn_cost_usd.clone(),
             model: (&self.model).into(),
             profile: Some(self.profile_id.clone()),
             subagent_context: self.subagent_context.clone(),
@@ -2543,7 +2605,7 @@ impl Thread {
         self.add_tool(WebSearchTool::new(
             self.project.read(cx).client().http_client(),
         ));
-        self.add_tool(GrepTool::new(self.project.clone()));
+        self.add_tool(GrepTool::new(self.project.clone(), cx.weak_entity()));
         self.add_tool(FindPathTool::new(self.project.clone()));
         self.add_tool(ListDirectoryTool::new(self.project.clone()));
         self.add_tool(ReadFileTool::new(
@@ -2554,6 +2616,7 @@ impl Thread {
         self.add_tool(TerminalTool::new(self.project.clone(), environment.clone()));
         self.add_tool(AskUserTool);
         if !self.is_subagent() {
+            self.add_tool(LowCostCodeSearchTool::new(environment.clone(), cx.weak_entity()));
             self.add_tool(CodeModeTool::new(cx.weak_entity()));
             self.add_tool(CreatePlanTool::new(cx.weak_entity()));
         }
@@ -2782,52 +2845,86 @@ impl Thread {
             })
     }
 
-    /// Replaces a `read_file` result with a short note when an identical result for
-    /// the same input is still in the request context (after the latest compaction),
-    /// so the same file text is not sent to the model twice.
-    fn dedup_read_file_result(&self, tool_result: &mut LanguageModelToolResult) {
-        if tool_result.is_error
-            || tool_result.tool_name.as_ref() != ReadFileTool::NAME
-            || !tool_result
-                .content
-                .iter()
-                .all(|content| matches!(content, LanguageModelToolResultContent::Text(_)))
-        {
-            return;
-        }
-        let tool_use_input = |message: &AgentMessage, id: &LanguageModelToolUseId| {
-            message.content.iter().find_map(|content| match content {
-                AgentMessageContent::ToolUse(tool_use) if &tool_use.id == id => {
-                    Some(tool_use.input.clone())
-                }
-                _ => None,
-            })
-        };
-        let Some(input) = self
-            .pending_message
-            .as_ref()
-            .and_then(|message| tool_use_input(message, &tool_result.tool_use_id))
-        else {
-            return;
-        };
+    fn uncompressed_agent_messages(&self) -> impl Iterator<Item = &AgentMessage> {
         // Messages kept beside a summary don't count: their tool outputs are cut short.
         let start_ix = latest_compaction_before(&self.messages, self.messages.len())
             .map_or(0, |(ix, _)| ix + 1);
-        let already_in_context = self.messages[start_ix..]
+        self.messages[start_ix..]
             .iter()
             .filter_map(|message| message.as_agent_message())
-            .any(|message| {
-                message.tool_results.values().any(|earlier| {
-                    !earlier.is_error
-                        && earlier.tool_name == tool_result.tool_name
-                        && earlier.content == tool_result.content
-                        && tool_use_input(message, &earlier.tool_use_id).as_ref() == Some(&input)
-                })
-            });
-        if already_in_context {
-            tool_result.content = vec![LanguageModelToolResultContent::Text(Arc::from(
-                "文件内容与本对话中此前一次参数相同的 read_file 结果完全一致，请直接参考那次结果，无需再次读取。",
-            ))];
+    }
+
+    pub(crate) fn file_reads_in_context<'a>(
+        &'a self,
+        only_path: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a str, Arc<str>)> {
+        self.uncompressed_agent_messages().flat_map(move |message| {
+            message.content.iter().filter_map(move |content| {
+                let AgentMessageContent::ToolUse(tool_use) = content else {
+                    return None;
+                };
+                let result = message.tool_results.get(&tool_use.id)?;
+                if result.is_error {
+                    return None;
+                }
+                let [LanguageModelToolResultContent::Text(text)] = result.content.as_slice() else {
+                    return None;
+                };
+                if recorded_tool_name(result.tool_name.as_ref()) == LowCostCodeSearchTool::NAME {
+                    return Some(
+                        LowCostCodeSearchTool::source_blocks(text)
+                            .filter(|(path, _)| only_path.is_none_or(|target| *path == target))
+                            .map(|(path, source)| (path, Arc::from(source)))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                if result.tool_name.as_ref() != ReadFileTool::NAME {
+                    return None;
+                }
+                let language_model::LanguageModelToolUseInput::Json(input) = &tool_use.input else {
+                    return None;
+                };
+                let path = input.get("path")?.as_str()?;
+                if only_path.is_some_and(|target| path != target) {
+                    return None;
+                }
+                Some(vec![(path, text.clone())])
+            }).flatten()
+        })
+    }
+
+    /// Only suppress reads covered by source still visible after the latest compaction.
+    fn dedup_read_file_result(&self, tool_result: &mut LanguageModelToolResult) {
+        if tool_result.is_error || tool_result.tool_name.as_ref() != ReadFileTool::NAME {
+            return;
+        }
+        let [LanguageModelToolResultContent::Text(text)] = tool_result.content.as_mut_slice() else {
+            return;
+        };
+        let Some(message) = &self.pending_message else {
+            return;
+        };
+        let path = message.content.iter().find_map(|content| {
+            let AgentMessageContent::ToolUse(tool_use) = content else {
+                return None;
+            };
+            if tool_use.id != tool_result.tool_use_id {
+                return None;
+            }
+            let language_model::LanguageModelToolUseInput::Json(input) = &tool_use.input else {
+                return None;
+            };
+            input.get("path")?.as_str()
+        });
+        let Some(path) = path else {
+            return;
+        };
+        let previous = self
+            .file_reads_in_context(Some(path))
+            .map(|(_, source)| source)
+            .collect::<Vec<_>>();
+        if let Some(incremental) = ReadFileTool::incremental_text(text, &previous) {
+            *text = incremental.into();
         }
     }
 
@@ -2839,23 +2936,41 @@ impl Thread {
         // since a re-split prompt can shrink individual buckets. The turn's entry
         // is created when the request starts and is gone only if the turn was
         // removed since, in which case its usage no longer counts.
-        if let Some(turn_usage) = self
-            .current_request_user_message_id
-            .as_ref()
-            .and_then(|id| self.turn_token_usage.get_mut(id))
+        if let Some(id) = &self.current_request_user_message_id
+            && let Some(turn_usage) = self.turn_token_usage.get_mut(id)
         {
             *turn_usage = *turn_usage - previous_accounted_usage + current_accounted_usage;
+            if current_accounted_usage != TokenUsage::default() {
+                let cost = self
+                    .current_request_pricing
+                    .as_ref()
+                    .and_then(|(price, prior)| {
+                        price.estimate_cost_usd(current_accounted_usage).map(|cost| prior + cost)
+                    });
+                self.turn_cost_usd.insert(id.clone(), cost);
+            }
         }
     }
 
     /// Starts accounting a new request, attributing it to the latest user message.
-    fn begin_request_usage(&mut self) {
+    fn begin_request_usage(&mut self, model: &LanguageModel) {
         self.current_request_token_usage = TokenUsage::default();
         self.current_request_user_message_id =
             self.last_user_message().map(|message| message.id.clone());
         if let Some(id) = &self.current_request_user_message_id {
             self.turn_token_usage.entry(id.clone()).or_default();
+            let prior = self.turn_cost_usd.get(id).copied().unwrap_or(Some(0.));
+            self.current_request_pricing = model.model_cost_info().zip(prior);
+        } else {
+            self.current_request_pricing = None;
         }
+    }
+
+    pub fn conversation_cost_usd(&self) -> Option<f64> {
+        if self.turn_cost_usd.is_empty() {
+            return None;
+        }
+        self.turn_cost_usd.values().copied().sum()
     }
 
     /// Usage of every request made for the turns still in this conversation.
@@ -2931,6 +3046,7 @@ impl Thread {
                 Message::User(message) => {
                     self.request_token_usage.remove(&message.id);
                     self.turn_token_usage.remove(&message.id);
+                    self.turn_cost_usd.remove(&message.id);
                     self.codemode_store.retain(|(owner, _)| owner != &message.id);
                 }
                 Message::Agent(_) | Message::Resume | Message::Compaction(_) => {}
@@ -3111,7 +3227,7 @@ impl Thread {
         let cut_ix = self.compaction_cut_ix(end_ix);
         let request_end_ix = self.compaction_request_end_ix(end_ix, cut_ix, &model, cx);
         let request = self.build_compaction_request(request_end_ix, &model, cx);
-        self.begin_request_usage();
+        self.begin_request_usage(&model);
         Ok((model, request, cut_ix))
     }
 
@@ -3361,6 +3477,7 @@ impl Thread {
         id: ClientUserMessageId,
         cx: &mut Context<Self>,
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
+        ensure!(!self.is_context_search(), "内部代码检索会话不支持上下文压缩");
         if self.compaction_model(cx).is_none() {
             return Err(anyhow!(NoModelConfiguredError));
         }
@@ -3648,7 +3765,7 @@ impl Thread {
                 this.refresh_turn_tools(cx);
                 this.freeze_system_prompt_context(cx);
                 let request = this.build_completion_request(intent, &model, cx);
-                this.begin_request_usage();
+                this.begin_request_usage(&model);
                 anyhow::Ok((model, provider, request))
             })??;
 
@@ -3789,6 +3906,9 @@ impl Thread {
 
             if let Some(refusal_error) = refusal_error {
                 let maybe_fallback = this.update(cx, |this, cx| -> Option<LanguageModel> {
+                    if this.is_context_search() {
+                        return None;
+                    }
                     let current_model = refusal_fallback_model.as_ref().or(this.model())?;
                     let fallback_id = match current_model.refusal_fallback_model_id() {
                         Some(id) => id,
@@ -4537,13 +4657,14 @@ impl Thread {
 
         let fs = self.project.read(cx).fs().clone();
         let tool_call_id = scoped_tool_call_id(owning_message_ix, &tool_use_id);
-        let tool_event_stream = ToolCallEventStream::new(
+        let mut tool_event_stream = ToolCallEventStream::new(
             tool_use_id.clone(),
             tool_call_id,
             event_stream.clone(),
             Some(fs),
             cancellation_rx,
         );
+        tool_event_stream.project_only = self.is_context_search();
         tool_event_stream.update_fields(|update| update.status(acp_v2::ToolCallStatus::InProgress));
         let supports_images = self.model().is_some_and(|model| model.supports_images());
         let tool_result = tool.run(tool_input, tool_event_stream, cx);
@@ -4924,6 +5045,23 @@ impl Thread {
         cx.notify()
     }
 
+    fn request_tools(
+        tools: &BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    ) -> Vec<LanguageModelRequestTool> {
+        tools
+            .iter()
+            .map(|(tool_name, tool)| {
+                log::trace!("Including tool: {}", tool_name);
+                LanguageModelRequestTool::function(
+                    tool_name.to_string(),
+                    tool.description().to_string(),
+                    tool.input_schema(),
+                    tool.supports_input_streaming(),
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn build_completion_request(
         &self,
         completion_intent: CompletionIntent,
@@ -4940,7 +5078,7 @@ impl Thread {
         let tools = self
             .running_turn
             .as_ref()
-            .map(|turn| request_tools(&turn.tools))
+            .map(|turn| Self::request_tools(&turn.tools))
             .unwrap_or_default();
 
         log::debug!("Building completion request");
@@ -5051,7 +5189,15 @@ impl Thread {
                 })
             })
             .filter_map(|(tool_name, tool)| {
-                let enabled = if tool_name.as_ref() == CodeModeTool::NAME {
+                let enabled = if tool_name.as_ref() == LowCostCodeSearchTool::NAME {
+                    !self.is_subagent() && self.project.read(cx).is_local()
+                        && settings.profiles.get(&self.profile_id).is_some_and(|profile| {
+                            profile.is_tool_enabled(LowCostCodeSearchTool::NAME)
+                                && profile.is_tool_enabled(GrepTool::NAME)
+                                && profile.is_tool_enabled(ReadFileTool::NAME)
+                        })
+                        && LowCostCodeSearchTool::model(cx).is_some()
+                } else if tool_name.as_ref() == CodeModeTool::NAME {
                     !self.is_subagent() && settings.enabled(cx) && settings.code_mode
                 } else {
                     profiles.iter().any(|profile| profile.is_tool_enabled(tool_name.as_ref()))
@@ -5087,7 +5233,11 @@ impl Thread {
         tools
     }
 
-    fn tool_for_invocation(&self, name: &str, cx: &App) -> Result<Arc<dyn AnyAgentTool>> {
+    pub(crate) fn tool_for_invocation(
+        &self,
+        name: &str,
+        cx: &App,
+    ) -> Result<Arc<dyn AnyAgentTool>> {
         self.profile_tools(&[&self.profile_id], cx)
             .remove(name)
             .with_context(|| format!("The `{name}` tool is disabled in the current profile"))
@@ -5232,6 +5382,12 @@ impl Thread {
             .map(|c| c.parent_thread_id.clone())
     }
 
+    pub(crate) fn is_context_search(&self) -> bool {
+        self.subagent_context.as_ref()
+            .and_then(|context| context.allowed_tools.as_ref())
+            .is_some_and(|tools| tools.project_only)
+    }
+
     pub fn depth(&self) -> u8 {
         self.subagent_context.as_ref().map(|c| c.depth).unwrap_or(0)
     }
@@ -5268,7 +5424,8 @@ impl Thread {
     }
 
     pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
-        AgentSettings::get_global(cx).auto_compact.enabled
+        !self.is_context_search()
+            && AgentSettings::get_global(cx).auto_compact.enabled
             && self.input_token_capacity().is_some_and(|max_input_tokens| {
                 // Models with a small context window don't leave enough headroom for a
                 // compaction pass; the UI warns the user about the token limit instead.
@@ -5372,6 +5529,9 @@ impl Thread {
         conversation_model: Option<&LanguageModel>,
         cx: &App,
     ) -> String {
+        if self.is_context_search() {
+            return LowCostCodeSearchTool::instructions(self.project.read(cx), cx);
+        }
         let (project_context, user_agents_md) = self.system_prompt_context(cx);
         let settings = AgentSettings::get_global(cx);
         let agent_types = settings
@@ -5663,7 +5823,7 @@ impl Thread {
                 None,
                 cx,
             ),
-            tools: request_tools(&tools),
+            tools: Self::request_tools(&tools),
             // Changing tool choice can invalidate the cached prefix. Ask for text
             // only in the compaction prompt instead.
             tool_choice: None,
@@ -5833,23 +5993,6 @@ fn fallback_compaction_summary(messages: &[LanguageModelRequestMessage]) -> Stri
         .nth(FALLBACK_COMPACTION_SUMMARY_CHARS - 1)
         .map_or(0, |(index, _)| index);
     format!("最近的对话记录:\n{}", &transcript[start..])
-}
-
-fn request_tools(
-    tools: &BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
-) -> Vec<LanguageModelRequestTool> {
-    tools
-        .iter()
-        .map(|(tool_name, tool)| {
-            log::trace!("Including tool: {}", tool_name);
-            LanguageModelRequestTool::function(
-                tool_name.to_string(),
-                tool.description().to_string(),
-                tool.input_schema(),
-                tool.supports_input_streaming(),
-            )
-        })
-        .collect()
 }
 
 fn total_input_tokens(usage: language_model::TokenUsage) -> u64 {
@@ -6803,6 +6946,7 @@ pub struct ToolCallEventStream {
     stream: ThreadEventStream,
     fs: Option<Arc<dyn Fs>>,
     cancellation_rx: watch::Receiver<bool>,
+    pub(crate) project_only: bool,
 }
 
 impl ToolCallEventStream {
@@ -6854,6 +6998,7 @@ impl ToolCallEventStream {
             stream,
             fs,
             cancellation_rx,
+            project_only: false,
         }
     }
 

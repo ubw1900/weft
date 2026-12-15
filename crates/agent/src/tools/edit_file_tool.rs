@@ -19,7 +19,8 @@ const DEFAULT_UI_TEXT: &str = "Editing file";
 
 /// This is a tool for applying edits to an existing file.
 ///
-/// Before using this tool, use the `read_file` tool to understand the file's contents and context.
+/// Before editing, use the numbered source from `read_file` or `low_cost_code_search` directly.
+/// `[READ]` is `read_file` source; `[IN_CONTEXT]` refers to identical earlier lines. Read only missing or changed lines. Locations alone are not file reads.
 /// To create a new file or overwrite an existing one with completely new contents, use the `write_file` tool instead.
 ///
 /// `read_file` prefixes each line of file content with its line number followed by a single tab.
@@ -1832,6 +1833,7 @@ mod tests {
             read_tool.clone().run(
                 ToolInput::resolved(crate::ReadFileToolInput {
                     path: "root/test.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),
@@ -1902,6 +1904,7 @@ mod tests {
             read_tool.clone().run(
                 ToolInput::resolved(crate::ReadFileToolInput {
                     path: "root/test.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),
@@ -1986,6 +1989,7 @@ mod tests {
             read_tool.clone().run(
                 ToolInput::resolved(crate::ReadFileToolInput {
                     path: "root/test.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),

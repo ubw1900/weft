@@ -9,6 +9,7 @@ use language_model::{LanguageModelProviderId, LanguageModelRegistry, OPEN_AI_PRO
 
 pub mod extension;
 mod model_monitor;
+pub mod model_pricing;
 pub mod provider;
 mod settings;
 
@@ -119,6 +120,8 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
             cx,
         );
     });
+
+    model_pricing::init(cx);
 
     let registry = registry.downgrade();
     cx.observe_global::<SettingsStore>(move |cx| {

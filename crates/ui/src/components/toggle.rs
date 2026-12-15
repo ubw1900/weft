@@ -508,6 +508,8 @@ impl RenderOnce for Switch {
                         })
                         .when_some(self.on_click.clone(), |this, on_click| {
                             this.on_click(move |_, window, cx| {
+                                // The surrounding label also handles clicks on the switch.
+                                cx.stop_propagation();
                                 on_click(&self.toggle_state.inverse(), window, cx)
                             })
                         })
@@ -1096,5 +1098,47 @@ impl Component for Switch {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext};
+
+    struct SwitchTestView {
+        clicks: usize,
+    }
+
+    impl Render for SwitchTestView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex().child(
+                div().debug_selector(|| "switch".to_owned()).child(
+                    Switch::new("rule-switch", ToggleState::Unselected)
+                        .tab_index(0isize)
+                        .on_click(cx.listener(|view, _, _, _| view.clicks += 1)),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn focusable_switch_fires_once_per_click(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| SwitchTestView { clicks: 0 });
+        let bounds = cx.debug_bounds("switch").expect("switch bounds");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        assert_eq!(view.read_with(cx, |view, _| view.clicks), 1);
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("space").expect("valid keystroke"),
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.clicks), 2);
     }
 }

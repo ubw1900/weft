@@ -3895,7 +3895,7 @@ impl NativeThreadEnvironment {
         cx: &mut App,
     ) -> Result<Rc<dyn SubagentHandle>> {
         let settings = agent_settings::AgentSettings::get_global(cx);
-        let Some(subagent_type) = settings.subagent_config(agent_type.as_deref()) else {
+        let Some(mut subagent_type) = settings.subagent_config(agent_type.as_deref()) else {
             let available = settings
                 .subagent_configs()
                 .into_iter()
@@ -3907,21 +3907,29 @@ impl NativeThreadEnvironment {
                 agent_type.unwrap_or_default()
             );
         };
-        let model = if let Some(model_id) = model {
+        if let Some(model_id) = model {
             let available = self.agent.read_with(cx, |agent, _| {
                 agent.models.model_from_id(&model_id).is_some()
             })?;
             if !available {
                 anyhow::bail!("模型 {model_id} 不可用。");
             }
-            Some(subagent_model_id_to_selection(
+            subagent_type.model = Some(subagent_model_id_to_selection(
                 &model_id,
                 subagent_type.model.as_ref(),
                 cx,
-            ))
-        } else {
-            None
-        };
+            ));
+        }
+        self.start_subagent_thread(label, subagent_type, None, cx)
+    }
+
+    fn start_subagent_thread(
+        &self,
+        label: String,
+        subagent_type: agent_settings::SubagentConfig,
+        search_model: Option<LanguageModel>,
+        cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
         let Some(parent_thread_entity) = self.thread.upgrade() else {
             anyhow::bail!("父对话线程已不存在".to_string());
         };
@@ -3934,8 +3942,15 @@ impl NativeThreadEnvironment {
         }
 
         let subagent_thread: Entity<Thread> = cx.new(|cx| {
-            let mut thread =
-                Thread::new_subagent(&parent_thread_entity, &subagent_type, model.as_ref(), cx);
+            let mut thread = Thread::new_subagent(&parent_thread_entity, &subagent_type, None, cx);
+            if let Some(model) = search_model {
+                let settings = agent_settings::AgentSettings::get_global(cx);
+                let selection = agent_settings::language_model_to_selection(
+                    &model,
+                    settings.fast_context_search_model.as_ref(),
+                );
+                thread.apply_subagent_model(model, &selection);
+            }
             thread.set_title(label.into(), cx);
             thread
         });
@@ -3978,6 +3993,7 @@ impl NativeThreadEnvironment {
             anyhow::Ok((session.thread.clone(), acp_thread))
         })??;
 
+        anyhow::ensure!(!subagent_thread.read(cx).is_context_search(), "内部代码检索会话不可恢复");
         self.prompt_subagent(session_id, subagent_thread, acp_thread)
     }
 
@@ -4044,6 +4060,19 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         self.create_subagent_thread(label, agent_type, model, cx)
     }
 
+    fn create_context_search(
+        &self,
+        model: LanguageModel,
+        cx: &mut App,
+    ) -> Result<Rc<dyn SubagentHandle>> {
+        self.start_subagent_thread(
+            "低成本代码检索".into(),
+            LowCostCodeSearchTool::config(),
+            Some(model),
+            cx,
+        )
+    }
+
     fn resume_subagent(
         &self,
         session_id: acp_v2::SessionId,
@@ -4083,6 +4112,13 @@ impl SubagentHandle for NativeSubagentHandle {
 
     fn num_entries(&self, cx: &App) -> usize {
         self.acp_thread.read(cx).entries().len()
+    }
+
+    fn grep_history(&self, read_ranges: &HashMap<String, Vec<[usize; 2]>>, cx: &App) -> String {
+        self.subagent_thread
+            .read(cx)
+            .context_search_greps
+            .render(read_ranges)
     }
 
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>> {
@@ -4192,7 +4228,9 @@ impl SubagentHandle for NativeSubagentHandle {
                 })
                 .ok();
 
-            let result = if discard_partial_output {
+            let result = if discard_partial_output
+                || thread.read_with(cx, |thread, _| thread.is_context_search())
+            {
                 result
             } else {
                 result.map_err(|error| {

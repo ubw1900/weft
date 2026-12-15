@@ -1081,7 +1081,7 @@
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.
       "position": "right",
       // Default width of the Threads Sidebar.
-      "default_width": 300,
+      "default_width": 230,
     },
     // Default fixed width when the agent panel is docked to the left or right and
     // `flexible` is false.
@@ -1102,13 +1102,13 @@
       // Whether the agent can delegate tasks to subagents. When disabled, the
       // `spawn_agent` tool is not offered to the agent.
       "enabled": true,
-      // Model for the built-in search subagent. null uses the parent thread's model.
+      // Model for the built-in scout subagent. null uses the parent thread's model.
       "search_model": null,
-      // Overrides for the built-in "general" and "search" subagents. Each can set
+      // Overrides for the built-in "general" and "scout" subagents. Each can set
       // "description", "instructions", "tools" (tool name -> true/false), and
       // "mcp_tools" (true/false).
       // "general": {},
-      // "search": {},
+      // "search": {}, // Overrides for the scout subagent.
       // Custom subagents, keyed by name. Each entry has a "description", optional
       // "instructions", an optional "model", "tools" (tool name -> true/false,
       // unlisted tools are enabled), and "mcp_tools" (default true).
@@ -1194,6 +1194,10 @@
     },
     // Allow the native Agent to call its tools from sandboxed JavaScript.
     "code_mode": false,
+    // null enables search when the selected model costs at most $0.50 per million input tokens.
+    "fast_context_search": null,
+    // null selects the lowest known input price across configured providers.
+    "fast_context_search_model": null,
     "default_profile": "write",
     "profiles": {
       "write": {
@@ -1204,6 +1208,7 @@
           "delete_path": true,
           "diagnostics": true,
           "edit_file": true,
+          "low_cost_code_search": true,
           "fetch": true,
           "find_path": true,
           "find_references": true,
@@ -1230,6 +1235,7 @@
           "ask_user": true,
           "create_plan": true,
           "diagnostics": true,
+          "low_cost_code_search": true,
           "fetch": true,
           "find_path": true,
           "find_references": true,
@@ -1251,6 +1257,7 @@
         "tools": {
           "ask_user": true,
           "diagnostics": true,
+          "low_cost_code_search": true,
           "fetch": true,
           "find_path": true,
           "find_references": true,
@@ -1289,6 +1296,9 @@
     //
     // Default: false
     "expand_terminal_card": false,
+    // Lines to include before (0–5) and after (0–10) each agent grep match.
+    "grep_context_before": 0,
+    "grep_context_after": 0,
     // API key for Tavily (https://tavily.com). When set, `search_web` queries
     // Tavily first and uses the free sources only if the request fails or
     // returns no results. The `fetch` tool uses Tavily Extract to retrieve

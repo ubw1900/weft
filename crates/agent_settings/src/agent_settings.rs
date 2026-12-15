@@ -9,7 +9,7 @@ use collections::{HashSet, IndexMap};
 use fs::Fs;
 use futures::channel::oneshot;
 use gpui::{App, Pixels, SharedString, px};
-use language_model::LanguageModel;
+use language_model::{LanguageModel, LanguageModelCostInfo, LanguageModelRegistry};
 use project::DisableAiSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,11 +42,11 @@ pub const THREADS_LIST_MAX_WIDTH: Pixels = px(800.0);
 /// Name of the built-in subagent type that has the parent thread's tools.
 pub const GENERAL_SUBAGENT_TYPE: &str = "general";
 /// Name of the built-in subagent type for gathering facts.
-pub const SEARCH_SUBAGENT_TYPE: &str = "search";
+pub const SEARCH_SUBAGENT_TYPE: &str = "scout";
 
 pub const GENERAL_SUBAGENT_DESCRIPTION: &str = "General-purpose agent with the same tools as you. Use it for self-contained tasks that may need edits or commands.";
 pub const SEARCH_SUBAGENT_DESCRIPTION: &str = "Finds code, files, and facts in the project or on the web without making changes.";
-pub const SEARCH_SUBAGENT_INSTRUCTIONS: &str = "You are a search agent. Use tools only to gather information. Do not use commands or other tools to modify files or external state. Report only relevant facts directly supported by the sources you inspected. Keep the report concise and cite file paths with line numbers for code findings, or URLs for web findings. If you cannot verify something, say so. Do not offer interpretations, inferences, judgments, or recommendations. Do not propose or attempt edits.";
+pub const SEARCH_SUBAGENT_INSTRUCTIONS: &str = "You are a scout agent. Use tools only to gather information. Do not use commands or other tools to modify files or external state. Report only relevant facts directly supported by the sources you inspected. Keep the report concise and cite file paths with line numbers for code findings, or URLs for web findings. If you cannot verify something, say so. Do not offer interpretations, inferences, judgments, or recommendations. Do not propose or attempt edits.";
 
 /// Built-in tools that can be turned on or off per subagent type. A subagent
 /// never gets `spawn_agent` or `create_plan`, so they aren't listed.
@@ -223,6 +223,8 @@ impl AutoCompactSettings {
 pub struct AgentSettings {
     pub enabled: bool,
     pub code_mode: bool,
+    pub fast_context_search: Option<bool>,
+    pub fast_context_search_model: Option<LanguageModelSelection>,
     pub button: bool,
     pub dock: AgentDockPosition,
     pub flexible: bool,
@@ -261,6 +263,8 @@ pub struct AgentSettings {
     pub auto_compact: AutoCompactSettings,
     pub expand_edit_card: bool,
     pub expand_terminal_card: bool,
+    pub grep_context_before: usize,
+    pub grep_context_after: usize,
     pub thinking_display: ThinkingBlockDisplay,
     pub cancel_generation_on_terminal_stop: bool,
     pub use_modifier_to_send: bool,
@@ -390,9 +394,20 @@ impl AgentSettings {
     /// The subagent type named `name`, or the general type when `name` is `None`.
     pub fn subagent_config(&self, name: Option<&str>) -> Option<SubagentConfig> {
         let name = name.unwrap_or(GENERAL_SUBAGENT_TYPE);
-        self.subagent_configs()
-            .into_iter()
+        let configs = self.subagent_configs();
+        configs
+            .iter()
             .find(|config| config.name.as_ref() == name)
+            .or_else(|| {
+                if name == "search" {
+                    configs
+                        .iter()
+                        .find(|config| config.name.as_ref() == SEARCH_SUBAGENT_TYPE)
+                } else {
+                    None
+                }
+            })
+            .cloned()
     }
 }
 
@@ -402,7 +417,54 @@ pub struct ThreadsSidebarSettings {
     pub default_width: Pixels,
 }
 
+pub struct FastContextSearch {
+    pub enabled: bool,
+    pub model: Option<LanguageModel>,
+}
+
+impl FastContextSearch {
+    pub fn input_price(model: &LanguageModel) -> Option<f64> {
+        match &model.cost_info {
+            Some(LanguageModelCostInfo::TokenCost { input_token_cost_per_1m, .. }) => {
+                Some(*input_token_cost_per_1m)
+            }
+            _ => None,
+        }
+    }
+}
+
 impl AgentSettings {
+    pub fn resolve_fast_context_search(&self, cx: &App) -> FastContextSearch {
+        let mut models = LanguageModelRegistry::read_global(cx)
+            .visible_providers()
+            .into_iter()
+            .filter(|provider| provider.is_added(cx) && provider.is_authenticated(cx))
+            .flat_map(|provider| provider.provided_models(cx))
+            .filter(|model| model.disabled_reason.is_none() && model.supports_tools());
+        let model = if let Some(selection) = &self.fast_context_search_model {
+            models.find(|model| {
+                selection.provider.0 == model.provider_id.0.as_ref()
+                    && selection.model == model.id.0.as_ref()
+            })
+        } else {
+            models
+                .filter_map(|model| Some((FastContextSearch::input_price(&model)?, model)))
+                .min_by(|(left_price, left), (right_price, right)| {
+                    left_price.total_cmp(right_price)
+                        .then_with(|| left.provider_id.0.cmp(&right.provider_id.0))
+                        .then_with(|| left.id.0.cmp(&right.id.0))
+                })
+                .map(|(_, model)| model)
+        };
+        let enabled = self.fast_context_search.unwrap_or_else(|| {
+            model
+                .as_ref()
+                .and_then(FastContextSearch::input_price)
+                .is_some_and(|price| price <= 0.50)
+        });
+        FastContextSearch { enabled, model }
+    }
+
     pub fn enabled(&self, cx: &App) -> bool {
         self.enabled && !DisableAiSettings::get_global(cx).disable_ai
     }
@@ -891,6 +953,8 @@ impl Settings for AgentSettings {
         Self {
             enabled: agent.enabled.unwrap(),
             code_mode: agent.code_mode.unwrap_or(false),
+            fast_context_search: agent.fast_context_search,
+            fast_context_search_model: agent.fast_context_search_model,
             button: agent.button.unwrap(),
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
@@ -972,6 +1036,8 @@ impl Settings for AgentSettings {
             },
             expand_edit_card: agent.expand_edit_card.unwrap(),
             expand_terminal_card: agent.expand_terminal_card.unwrap(),
+            grep_context_before: agent.grep_context_before.unwrap_or_default().min(5),
+            grep_context_after: agent.grep_context_after.unwrap_or_default().min(10),
             thinking_display: agent.thinking_display.unwrap(),
             cancel_generation_on_terminal_stop: agent.cancel_generation_on_terminal_stop.unwrap(),
             use_modifier_to_send: agent.use_modifier_to_send.unwrap(),
@@ -1203,7 +1269,7 @@ mod tests {
         AgentSettings::register(cx);
 
         for (content, expected_position, expected_width) in [
-            (r#"{}"#, SidebarDockPosition::Right, px(300.)),
+            (r#"{}"#, SidebarDockPosition::Right, px(230.)),
             (
                 r#"{ "agent": { "threads_sidebar": { "position": "right", "default_width": 360 } } }"#,
                 SidebarDockPosition::Right,
@@ -1212,7 +1278,7 @@ mod tests {
             (
                 r#"{ "agent": { "threads_sidebar": { "position": "left" } } }"#,
                 SidebarDockPosition::Left,
-                px(300.),
+                px(230.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "default_width": 360 } } }"#,
@@ -1222,12 +1288,12 @@ mod tests {
             (
                 r#"{ "agent": { "threads_sidebar": { "position": null, "default_width": null } } }"#,
                 SidebarDockPosition::Right,
-                px(300.),
+                px(230.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": null } }"#,
                 SidebarDockPosition::Right,
-                px(300.),
+                px(230.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "default_width": 5 } } }"#,
@@ -1352,7 +1418,7 @@ mod tests {
             assert_legacy_edit(&reset_after_set_text);
 
             let expected_width = match field {
-                Field::DefaultWidth => px(300.),
+                Field::DefaultWidth => px(230.),
                 Field::Position => px(360.),
             };
             let expected_position = match field {

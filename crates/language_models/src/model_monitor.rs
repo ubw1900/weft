@@ -1,6 +1,6 @@
 mod db;
 
-use crate::AllLanguageModelSettings;
+use crate::{AllLanguageModelSettings, model_pricing};
 use anyhow::{Result, anyhow};
 use collections::{HashMap, VecDeque};
 use db::ModelCallDatabase;
@@ -261,7 +261,7 @@ impl Drop for ObservedCall {
     }
 }
 
-const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn first_response_timer(call: &ModelCall, executor: BackgroundExecutor) -> BoxFuture<'static, ()> {
@@ -445,10 +445,10 @@ mod timeout_tests {
                 Ok(input.boxed())
             },
         ));
-        advance(cx, 90);
+        advance(cx, FIRST_RESPONSE_TIMEOUT.as_secs() + 1);
         assert!(response.as_mut().now_or_never().is_none());
         call.record_request("test".into(), None);
-        advance(cx, 50);
+        advance(cx, FIRST_RESPONSE_TIMEOUT.as_secs() - 10);
         headers.send(()).expect("waiting for headers");
         let mut stream = response.await.expect("stream");
         for event in [
@@ -503,7 +503,7 @@ mod timeout_tests {
             async move { Ok(request.await?.boxed()) },
         ));
         assert!(response.as_mut().now_or_never().is_none());
-        advance(cx, 60);
+        advance(cx, FIRST_RESPONSE_TIMEOUT.as_secs());
         assert!(matches!(
             response.await,
             Err(LanguageModelCompletionError::FirstResponseTimeout { .. })
@@ -694,19 +694,31 @@ impl<T: LanguageModelProvider> LanguageModelProvider for ObservedProvider<T> {
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.provider.default_model(cx)
+        self.provider
+            .default_model(cx)
+            .map(|model| model_pricing::with_price(model, cx))
     }
 
     fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
-        self.provider.default_fast_model(cx)
+        self.provider
+            .default_fast_model(cx)
+            .map(|model| model_pricing::with_price(model, cx))
     }
 
     fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
-        self.provider.provided_models(cx)
+        self.provider
+            .provided_models(cx)
+            .into_iter()
+            .map(|model| model_pricing::with_price(model, cx))
+            .collect()
     }
 
     fn recommended_models(&self, cx: &App) -> Vec<LanguageModel> {
-        self.provider.recommended_models(cx)
+        self.provider
+            .recommended_models(cx)
+            .into_iter()
+            .map(|model| model_pricing::with_price(model, cx))
+            .collect()
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

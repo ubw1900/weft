@@ -17,8 +17,8 @@ use std::{
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, MentionUri,
-    OutputTokensUpdate, SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState,
-    ToolCallLocation, decode_path_escapes,
+    OutputTokensUpdate, RewindMode, SessionMessageSide, SubmissionId, SubmissionResponse,
+    SubmissionState, ToolCallLocation, decode_path_escapes,
 };
 use agent::{
     AgentTool as _, AskUserAnswer, AskUserTool, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -2447,8 +2447,8 @@ pub struct ThreadView {
     pub queue_expanded: bool,
     pub editor_expanded: bool,
     /// Open context usage panel contents; `None` when the panel is closed.
-    context_usage: Option<agent::ContextBreakdown>,
-    context_usage_transition: ui::PopoverTransition<agent::ContextBreakdown>,
+    context_usage: Option<(agent::ContextBreakdown, Option<f64>)>,
+    context_usage_transition: ui::PopoverTransition<(agent::ContextBreakdown, Option<f64>)>,
     /// Open MCP servers panel; `None` when the panel is closed.
     mcp_servers_panel: Option<(Entity<McpServersPanel>, Subscription)>,
     mcp_servers_panel_transition: ui::PopoverTransition<Entity<McpServersPanel>>,
@@ -5124,7 +5124,9 @@ impl ThreadView {
                     .read(cx)
                     .checkpoint_paths_since(&client_id.as_shared_string())
             });
-            if !restore_paths.is_empty() {
+            let rewind_mode = if restore_paths.is_empty() {
+                RewindMode::RestoreFiles
+            } else {
                 let (answer_tx, answer_rx) = futures::channel::oneshot::channel();
                 this.update_in(cx, |this, window, cx| {
                     this.workspace.update(cx, |workspace, cx| {
@@ -5133,17 +5135,13 @@ impl ThreadView {
                         });
                     })
                 })??;
-                if !matches!(answer_rx.await, Ok(true)) {
+                let Ok(mode) = answer_rx.await else {
                     return anyhow::Ok(());
-                }
-            }
+                };
+                mode
+            };
 
-            // Check if there are any edits from prompts before the one being regenerated.
-            //
-            // If there are, we keep/accept them since we're not regenerating the prompt that created them.
-            //
-            // If editing the prompt that generated the edits, they are auto-rejected
-            // through the `rewind` function in the `acp_thread`.
+            // Protect earlier edits from rejection when restoring files.
             //
             // Subagent edits never show up as diffs in the parent thread's entries (they
             // are only forwarded to the parent's action log), so treat any earlier
@@ -5159,7 +5157,7 @@ impl ThreadView {
                 })
             });
 
-            if has_earlier_edits {
+            if rewind_mode == RewindMode::RestoreFiles && has_earlier_edits {
                 thread.update(cx, |thread, cx| {
                     thread.action_log().update(cx, |action_log, cx| {
                         action_log.keep_all_edits(cx);
@@ -5168,7 +5166,9 @@ impl ThreadView {
             }
 
             thread
-                .update(cx, |thread, cx| thread.rewind(client_id, cx))
+                .update(cx, |thread, cx| {
+                    thread.rewind_with_mode(client_id, rewind_mode, cx)
+                })
                 .await?;
             this.update_in(cx, |thread, window, cx| {
                 // Rewind can outlive a source update that replaces the editor with a fallback.
@@ -5676,15 +5676,23 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn compute_context_usage(&self, cx: &App) -> Option<agent::ContextBreakdown> {
+    fn compute_context_usage(&self, cx: &App) -> Option<(agent::ContextBreakdown, Option<f64>)> {
         // Use the usage the ring shows: it keeps the previous request's usage while a new turn
         // awaits its first response, when the native thread has none for the latest message.
         let thread = self.thread.read(cx);
         if let Some(native_thread) = self.as_native_thread(cx) {
             let usage = thread.token_usage()?;
-            return Some(native_thread.read(cx).context_breakdown(usage, cx));
+            let native_thread = native_thread.read(cx);
+            return Some((
+                native_thread.context_breakdown(usage, cx),
+                native_thread.conversation_cost_usd(),
+            ));
         }
-        thread.context_breakdown().cloned()
+        let cost_usd = thread
+            .cost()
+            .filter(|cost| cost.currency.eq_ignore_ascii_case("USD"))
+            .map(|cost| cost.amount);
+        Some((thread.context_breakdown()?.clone(), cost_usd))
     }
 
     fn toggle_context_usage(&mut self, cx: &mut Context<Self>) {
@@ -8391,9 +8399,10 @@ impl ThreadView {
                 window,
                 cx,
             )
-            .map(|breakdown| {
+            .map(|(breakdown, cost_usd)| {
                 let panel = super::context_usage_panel::ContextUsagePanel::new(
                     breakdown,
+                    cost_usd,
                     cx.listener(|this, _, _, cx| {
                         this.context_usage = None;
                         cx.notify();
@@ -15743,10 +15752,13 @@ impl ThreadView {
                             .is_some_and(|name| name.as_ref() == "read_file")
                         {
                             let start_line = tool_call
-                                .raw_input
-                                .as_ref()
-                                .and_then(|input| input.get("start_line"))
-                                .and_then(serde_json::Value::as_u64)
+                                .locations
+                                .first()
+                                .and_then(|location| location.line)
+                                .map(u64::from)
+                                .or_else(|| {
+                                    tool_call.raw_input.as_ref()?.get("start_line")?.as_u64()
+                                })
                                 .unwrap_or(1)
                                 .max(1);
                             let resolver = self.code_span_resolver.clone();
@@ -17478,6 +17490,19 @@ impl ThreadView {
                             file.first_line.map(|line| format!("L{line}").into())
                         }
                     };
+                    let (detail, tooltip) = if let Some(ranges) = &file.read_ranges {
+                        (
+                            Label::new(ranges.clone()).truncate(),
+                            format!("{}\n{ranges}", file.path).into(),
+                        )
+                    } else {
+                        let dir = if params.path.as_deref() == Some(&*file.dir) {
+                            SharedString::default()
+                        } else {
+                            file.dir.clone()
+                        };
+                        (Label::new(dir).truncate_start(), file.path.clone())
+                    };
                     let header = h_flex()
                         .id(("grep-file", file_ix))
                         .flex_none()
@@ -17488,7 +17513,7 @@ impl ThreadView {
                         .rounded_md()
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.element_hover))
-                        .tooltip(Tooltip::text(file.path.clone()))
+                        .tooltip(Tooltip::text(tooltip))
                         .on_click(open_at(file.path.clone(), file.first_line))
                         .child(file_icon)
                         .child(
@@ -17499,12 +17524,10 @@ impl ThreadView {
                             ),
                         )
                         .child(
-                            div().flex_1().min_w_0().child(
-                                Label::new(file.dir.clone())
-                                    .size(meta_size)
-                                    .color(Color::Muted)
-                                    .truncate_start(),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(detail.size(meta_size).color(Color::Muted)),
                         )
                         .children(trailing.map(|trailing| {
                             div()
@@ -17738,11 +17761,13 @@ impl ThreadView {
                 .or_else(|| source.strip_prefix("Read file `"))?
                 .split_once('`')?;
             let valid_suffix = suffix.is_empty()
-                || suffix.strip_prefix(" L").is_some_and(|numbers| {
-                    !numbers.is_empty()
-                        && numbers
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+                || suffix.strip_prefix(" L").is_some_and(|ranges| {
+                    ranges.split(", L").all(|range| {
+                        !range.is_empty()
+                            && range
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+                    })
                 });
             if !valid_suffix || label_path.is_empty() {
                 return None;

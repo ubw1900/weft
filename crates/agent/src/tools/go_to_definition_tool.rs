@@ -57,7 +57,7 @@ impl AgentTool for GoToDefinitionTool {
     fn run(
         self: Arc<Self>,
         input: ToolInput<Self::Input>,
-        _event_stream: ToolCallEventStream,
+        event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<String, String>> {
         let project = self.project.clone();
@@ -67,6 +67,11 @@ impl AgentTool for GoToDefinitionTool {
                 .await
                 .map_err(|e| format!("接收工具输入失败: {e}"))?;
 
+            if event_stream.project_only {
+                project.read_with(cx, |project, cx| {
+                    super::low_cost_code_search_tool::check_project_path(project, &input.symbol.file_path, cx)
+                })?;
+            }
             let resolved = input.symbol.resolve(&project, cx).await?;
 
             let definitions_task = project.update(cx, |project, cx| {
@@ -101,6 +106,11 @@ impl AgentTool for GoToDefinitionTool {
                     .target
                     .buffer
                     .read_with(cx, |_, cx| LocationDisplay::from_location(&link.target, cx));
+                if event_stream.project_only && project.read_with(cx, |project, cx| {
+                    super::low_cost_code_search_tool::check_project_path(project, &display.path, cx).is_err()
+                }) {
+                    continue;
+                }
                 write!(output, "\n## {display}\n").ok();
             }
 

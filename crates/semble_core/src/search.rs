@@ -5,4 +5,4 @@ mod rank;
 mod rerank;
 mod rrf;
 
-pub use rank::{MatchedFile, RankedChunk, RankedChunks, rank_chunks};
+pub use rank::{MatchSource, MatchedFile, RankedChunk, RankedChunks, ReadRange, rank_chunks};

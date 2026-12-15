@@ -3,6 +3,7 @@ use action_log::ActionLog;
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
+use collections::HashMap;
 use futures::FutureExt as _;
 use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Task};
 use language::LineEnding;
@@ -11,7 +12,7 @@ use project::{Project, WorktreeSettings, image_store};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings;
-use std::io::Read as _;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use util::markdown::{MarkdownCodeBlock, MarkdownInlineCode};
@@ -19,6 +20,10 @@ use util::rel_path::RelPath;
 
 fn tool_content_err(e: impl std::fmt::Display) -> LanguageModelToolResultContent {
     LanguageModelToolResultContent::from(e.to_string())
+}
+
+pub(super) fn file_not_found(path: &str) -> LanguageModelToolResultContent {
+    format!("{path} 未找到").into()
 }
 
 /// Resolves the optional `start_line` / `end_line` inputs from the tool schema
@@ -47,6 +52,72 @@ const MAX_LINE_LEN: usize = 2000;
 /// Marker appended to lines that exceed [`MAX_LINE_LEN`].
 const LINE_TRUNCATION_MARKER: &str =
     const_format::formatcp!("... (line truncated to {MAX_LINE_LEN} chars)");
+
+fn numbered_line(row: &str) -> Option<(usize, &str)> {
+    let (number, text) = row.split_once('\t')?;
+    Some((number.parse().ok()?, text))
+}
+
+// Only numbered, complete lines count as read; a page may end before the requested range does.
+pub(super) fn complete_read_lines(output: &str) -> impl Iterator<Item = (usize, &str)> {
+    output
+        .lines()
+        .filter_map(numbered_line)
+        .filter(|(_, text)| !text.ends_with(LINE_TRUNCATION_MARKER))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadState {
+    New,
+    InContext,
+    Truncated,
+}
+
+pub(super) struct ReadRun<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub state: ReadState,
+    pub source: &'a str,
+}
+
+pub(super) fn read_runs<'a>(text: &'a str, previous: &[Arc<str>]) -> (Vec<ReadRun<'a>>, &'a str) {
+    let seen = previous
+        .iter()
+        .flat_map(|output| complete_read_lines(output))
+        .collect::<HashMap<_, _>>();
+    let mut runs: Vec<ReadRun<'a>> = Vec::new();
+    let mut offset = 0;
+    let mut run_start = 0;
+    for row in text.split_inclusive('\n') {
+        let Some((number, code)) = numbered_line(row.trim_end_matches('\n')) else {
+            break;
+        };
+        let state = if code.ends_with(LINE_TRUNCATION_MARKER) {
+            ReadState::Truncated
+        } else if seen.get(&number).copied() == Some(code) {
+            ReadState::InContext
+        } else {
+            ReadState::New
+        };
+        if let Some(run) = runs.last_mut()
+            && run.end + 1 == number
+            && run.state == state
+        {
+            run.end = number;
+            run.source = &text[run_start..offset + row.len()];
+        } else {
+            run_start = offset;
+            runs.push(ReadRun {
+                start: number,
+                end: number,
+                state,
+                source: row,
+            });
+        }
+        offset += row.len();
+    }
+    (runs, &text[offset..])
+}
 
 /// Most file content `read_file` returns per call, roughly 20k tokens of source code.
 /// Larger files and longer line ranges return a page of this size that ends with a note
@@ -181,9 +252,10 @@ fn write_lines_numbered_within<'a>(
     None
 }
 
-struct StreamingLineAccumulator {
+struct StreamingLineAccumulator<'a> {
     start: u32,
     end: u32,
+    remaining: &'a [[u32; 2]],
     output: String,
     line_number: u32,
     total_lines: u32,
@@ -196,11 +268,12 @@ struct StreamingLineAccumulator {
     line_truncated: bool,
 }
 
-impl StreamingLineAccumulator {
-    fn new(start: u32, end: u32) -> Self {
+impl<'a> StreamingLineAccumulator<'a> {
+    fn new(start: u32, end: u32, remaining: &'a [[u32; 2]]) -> Self {
         Self {
             start,
             end,
+            remaining,
             output: String::new(),
             line_number: 0,
             total_lines: 0,
@@ -274,13 +347,19 @@ impl StreamingLineAccumulator {
             self.output.push('\n');
         }
         let added_content_bytes = self.output.len() - self.line_start_offset - self.line_prefix_len;
-        if self.line_number > self.start && self.content_bytes + added_content_bytes > MAX_READ_BYTES
-        {
+        if self.content_bytes + added_content_bytes > MAX_READ_BYTES {
             self.output.truncate(self.line_start_offset);
             self.next_line_after_budget = Some(self.line_number);
             return;
         }
         self.content_bytes += added_content_bytes;
+        if self.line_number == self.end
+            && let Some((&[start, end], remaining)) = self.remaining.split_first()
+        {
+            self.start = start;
+            self.end = end;
+            self.remaining = remaining;
+        }
     }
 
     fn reached_requested_end(&self) -> bool {
@@ -288,8 +367,8 @@ impl StreamingLineAccumulator {
     }
 }
 
-/// Streams a UTF-8 file in fixed 32 KiB chunks from `reader`, returning lines `start..=end`
-/// (1-based) with line numbers and up to [`MAX_READ_BYTES`] of file content.
+/// Streams a UTF-8 file in fixed 32 KiB chunks. All requested ranges share one
+/// [`MAX_READ_BYTES`] content budget and retain the original line numbers.
 ///
 /// Using fixed-size chunk reads prevents unbounded memory allocation on minified single-line
 /// or CR-only files while matching Zed's previous `Buffer`-backed behavior:
@@ -298,15 +377,18 @@ impl StreamingLineAccumulator {
 /// - Truncates lines longer than [`MAX_LINE_LEN`] characters
 /// - Appends a `[Partial view: ...]` note when stopped early by [`MAX_READ_BYTES`]
 fn read_line_range_from_reader(
-    mut reader: Box<dyn fs::ReadSeek + Send + Sync>,
+    mut reader: impl Read,
     start_line: Option<u32>,
     end_line: Option<u32>,
+    ranges: &[[u32; 2]],
 ) -> Result<String> {
     const CHUNK_SIZE: usize = 32 * 1024;
 
     let (start, end) = resolve_line_range(start_line, end_line);
-    let requested_end = end_line;
-    let mut acc = StreamingLineAccumulator::new(start, end);
+    let mut acc = match ranges.split_first() {
+        Some((&[first, last], rest)) => StreamingLineAccumulator::new(first, last, rest),
+        None => StreamingLineAccumulator::new(start, end, &[]),
+    };
 
     let mut read_buf = [0u8; CHUNK_SIZE];
     let mut pending_utf8 = Vec::with_capacity(4);
@@ -424,6 +506,9 @@ fn read_line_range_from_reader(
 
         while !rest.is_empty() {
             if acc.next_line_after_budget.is_some() {
+                if !ranges.is_empty() {
+                    break;
+                }
                 // Hand off the unconsumed remainder of this chunk to the fast line-count path.
                 let mut saw_any_after_last_nl = acc.in_line;
                 acc.in_line = false;
@@ -510,13 +595,22 @@ fn read_line_range_from_reader(
     }
 
     if let Some(next_line) = acc.next_line_after_budget {
+        if !ranges.is_empty() {
+            let mut remaining = vec![[next_line, acc.end]];
+            remaining.extend_from_slice(acc.remaining);
+            acc.output.push_str(&format!(
+                "[Partial view: 64 KiB content limit. Continue with ranges: {}]",
+                serde_json::to_string(&remaining)?,
+            ));
+            return Ok(acc.output);
+        }
         acc.output.push_str(&format!(
             "[Partial view: showing lines {start}-{last_line} of {total_lines}. read_file returns at most {max_kib} KiB of file content per call. To continue, call read_file with start_line: {next_line}",
             last_line = next_line - 1,
             total_lines = acc.total_lines,
             max_kib = MAX_READ_BYTES / 1024,
         ));
-        if let Some(end) = requested_end {
+        if let Some(end) = end_line {
             acc.output.push_str(&format!(" and end_line: {end}"));
         }
         acc.output
@@ -593,25 +687,28 @@ async fn authorize_external_read(
 /// those are project concerns.
 fn read_global_skill_file(
     canonical_path: &Path,
-    content: String,
-    start_line: Option<u32>,
-    end_line: Option<u32>,
-    requested_path: &str,
+    mut content: String,
+    input: &ReadFileToolInput,
     event_stream: &ToolCallEventStream,
 ) -> Result<LanguageModelToolResultContent, LanguageModelToolResultContent> {
-    let mut content = content;
+    event_stream.update_fields(|update| {
+        update.locations(vec![
+            acp::ToolCallLocation::new(canonical_path.to_path_buf()).line(input.first_line()),
+        ])
+    });
+    if let Some(ranges) = &input.ranges {
+        let result = read_line_range_from_reader(content.as_bytes(), None, None, ranges)
+            .map_err(tool_content_err)?;
+        input.publish_text(&result, event_stream);
+        return Ok(result.into());
+    }
+    let (start_line, end_line) = (input.start_line, input.end_line);
     // Match the buffer that edit_file opens, which drops the BOM and normalizes line endings,
     // so this output can be copied verbatim into old_text and line anchors.
     if content.starts_with('\u{FEFF}') {
         content.remove(0);
     }
     LineEnding::normalize(&mut content);
-    event_stream.update_fields(|update| {
-        update.locations(vec![
-            acp::ToolCallLocation::new(canonical_path.to_path_buf())
-                .line(start_line.map(|line| line.max(1))),
-        ])
-    });
 
     let (raw_text, first_line_number) = if start_line.is_some() || end_line.is_some() {
         // `split_inclusive` keeps each line's terminator attached, so the trailing
@@ -628,12 +725,7 @@ fn read_global_skill_file(
 
     let result_text = format_with_line_numbers(&raw_text, first_line_number);
 
-    let markdown = MarkdownCodeBlock {
-        tag: requested_path,
-        text: &result_text,
-    }
-    .to_string();
-    event_stream.update_fields(|update| update.content(vec![markdown.into()]));
+    input.publish_text(&result_text, event_stream);
 
     Ok(result_text.into())
 }
@@ -650,9 +742,10 @@ use crate::{
 /// Reads the content of the given file in the project.
 ///
 /// - Never attempt to read a path that hasn't been previously mentioned.
-/// - Files up to 64 KiB are returned in full. For a larger file, this tool returns its first 64 KiB and a note giving the start_line to continue from.
-///   Omit start_line and end_line to read a whole file: files up to 64 KiB come back in one call, so don't split them into ranges.
-/// - Each call returns at most 64 KiB of file content. A longer line range stops early with the same note.
+/// - If you know the file but not the location, use a targeted grep instead of scanning the file with broad reads.
+/// - Read the smallest relevant range (`start_line`, `end_line`). For separate sections of one file, use `ranges` in one call. Never pad or round the bounds.
+/// - Reuse unchanged lines already in context, including numbered source from `low_cost_code_search`. `[IN_CONTEXT]` marks lines identical to earlier visible source. Read only missing control flow or dependencies. Omit both bounds only when you need the whole file.
+/// - All ranges share a 64 KiB content budget. A partial view gives the next `start_line` or remaining `ranges`.
 /// - Lines longer than 2000 characters are truncated with `... (line truncated to 2000 chars)`.
 ///   Use `terminal` to inspect the full content of very long lines.
 /// - This tool supports reading image files. Supported formats: PNG, JPEG, WebP, GIF, BMP, TIFF.
@@ -685,11 +778,79 @@ pub struct ReadFileToolInput {
     /// Optional line number to end reading on (1-based index, inclusive)
     #[serde(default, deserialize_with = "deserialize_maybe_stringified")]
     pub end_line: Option<u32>,
+    /// For separate text sections, pass 1–32 inclusive [start, end] pairs, e.g. [[5,8],[30,42]].
+    /// Use positive line numbers and omit start_line and end_line. Lines return once in file order.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_maybe_stringified",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ranges: Option<Vec<[u32; 2]>>,
+}
+
+impl ReadFileToolInput {
+    pub(super) fn normalize_ranges(&mut self) -> Result<()> {
+        let Some(ranges) = &mut self.ranges else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.start_line.is_none() && self.end_line.is_none(),
+            "Use either ranges or start_line/end_line, not both"
+        );
+        anyhow::ensure!((1..=32).contains(&ranges.len()), "Expected 1–32 ranges");
+        anyhow::ensure!(
+            ranges.iter().all(|[start, end]| *start > 0 && start <= end),
+            "Each range must be [start, end] with 1 <= start <= end"
+        );
+        ranges.sort_unstable();
+        ranges.dedup_by(|[start, end], [_, previous_end]| {
+            if *start > previous_end.saturating_add(1) {
+                return false;
+            }
+            *previous_end = (*previous_end).max(*end);
+            true
+        });
+        Ok(())
+    }
+
+    fn first_line(&self) -> Option<u32> {
+        self.ranges
+            .as_ref()
+            .and_then(|ranges| ranges.first())
+            .map(|[start, _]| *start)
+            .or_else(|| self.start_line.map(|line| line.max(1)))
+    }
+
+    fn publish_text(&self, mut text: &str, event_stream: &ToolCallEventStream) {
+        let block = |text: &str| -> acp::ToolCallContent {
+            MarkdownCodeBlock {
+                tag: &self.path,
+                text,
+            }
+            .to_string()
+            .into()
+        };
+        let mut content = Vec::new();
+        // The UI's numbered code blocks require consecutive lines.
+        if let Some(ranges) = &self.ranges {
+            for [start, _] in ranges.iter().skip(1) {
+                let Some(offset) = text.find(&format!("\n{start}\t")) else {
+                    break;
+                };
+                let (section, rest) = text.split_at(offset + 1);
+                content.push(block(section));
+                text = rest;
+            }
+        }
+        content.push(block(text));
+        event_stream.update_fields(|update| update.content(content));
+    }
 }
 
 pub struct ReadFileTool {
     project: Entity<Project>,
     action_log: Entity<ActionLog>,
+    publish: bool,
 }
 
 impl ReadFileTool {
@@ -701,6 +862,35 @@ impl ReadFileTool {
         Self {
             project,
             action_log,
+            publish: true,
+        }
+    }
+
+    pub(crate) fn incremental_text(text: &str, previous: &[Arc<str>]) -> Option<String> {
+        if previous.is_empty() {
+            return None;
+        }
+        let (runs, notice) = read_runs(text, previous);
+        if !runs.iter().any(|run| run.state == ReadState::InContext) {
+            return None;
+        }
+        let mut output = String::new();
+        for run in runs {
+            if run.state == ReadState::InContext {
+                output.push_str(&format!("[IN_CONTEXT] L{}-{}\n", run.start, run.end));
+            } else {
+                output.push_str(run.source);
+            }
+        }
+        output.push_str(notice);
+        Some(output)
+    }
+
+    pub(super) fn for_context(project: Entity<Project>, action_log: Entity<ActionLog>) -> Self {
+        Self {
+            project,
+            action_log,
+            publish: false,
         }
     }
 }
@@ -724,9 +914,12 @@ impl AgentTool for ReadFileTool {
         input: Result<Self::Input, serde_json::Value>,
         cx: &mut App,
     ) -> SharedString {
-        let Ok(input) = input else {
+        let Ok(mut input) = input else {
             return "Read".into();
         };
+        if input.normalize_ranges().is_err() {
+            return "Read".into();
+        }
         let project = self.project.read(cx);
         let native_path = normalize_windows_tool_path(&input.path, project.path_style(cx));
         let resolved_path = native_path.as_deref().unwrap_or(&input.path);
@@ -740,6 +933,14 @@ impl AgentTool for ReadFileTool {
         let Some(path) = path else {
             return "Read".into();
         };
+        if let Some(ranges) = &input.ranges {
+            let label = ranges
+                .iter()
+                .map(|[start, end]| format!("L{start}-{end}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("Read `{path}` {label}").into();
+        }
         match (input.start_line, input.end_line) {
             (Some(start), Some(end)) => {
                 format!("Read `{path}` L{}-{}", start, end,)
@@ -761,10 +962,8 @@ impl AgentTool for ReadFileTool {
         let project = self.project.clone();
         let action_log = self.action_log.clone();
         cx.spawn(async move |cx| {
-            let input = input
-                .recv()
-                .await
-                .map_err(tool_content_err)?;
+            let mut input = input.recv().await.map_err(tool_content_err)?;
+            input.normalize_ranges().map_err(tool_content_err)?;
             let fs = project.read_with(cx, |project, _cx| project.fs().clone());
             let native_path = project.read_with(cx, |project, cx| {
                 normalize_windows_tool_path(&input.path, project.path_style(cx))
@@ -776,7 +975,7 @@ impl AgentTool for ReadFileTool {
             // outside any worktree, so the standard project-path machinery
             // would refuse them.
             let global_skill_files = cx.update(|cx| GlobalSkillFiles::for_project(&project, cx));
-            if let Some(skill_path) = global_skill_files
+            if !event_stream.project_only && let Some(skill_path) = global_skill_files
                 .resolve(Path::new(resolved_path), cx)
                 .await
             {
@@ -784,14 +983,7 @@ impl AgentTool for ReadFileTool {
                     .load(&skill_path, cx)
                     .await
                     .map_err(tool_content_err)?;
-                return read_global_skill_file(
-                    &skill_path,
-                    content,
-                    input.start_line,
-                    input.end_line,
-                    &input.path,
-                    &event_stream,
-                );
+                return read_global_skill_file(&skill_path, content, &input, &event_stream);
             }
 
             if !project.read_with(cx, |project, _| project.is_local()) {
@@ -807,6 +999,9 @@ impl AgentTool for ReadFileTool {
             });
 
             let (abs_path, metadata) = if let Some(external_path) = external_path {
+                if event_stream.project_only {
+                    return Err(tool_content_err("代码检索仅可读取项目内的文件"));
+                }
                 let metadata = authorize_external_read(
                     &external_path,
                     &input.path,
@@ -884,6 +1079,9 @@ impl AgentTool for ReadFileTool {
                 }
 
                 if let Some(canonical_target) = &symlink_canonical_target {
+                    if event_stream.project_only {
+                        return Err(tool_content_err("代码检索不可读取指向项目外的符号链接"));
+                    }
                     let authorize = cx.update(|cx| {
                         authorize_symlink_access(
                             Self::NAME,
@@ -900,20 +1098,25 @@ impl AgentTool for ReadFileTool {
                     .metadata(&abs_path)
                     .await
                     .map_err(tool_content_err)?
-                    .ok_or_else(|| tool_content_err(format!("{} 未找到", input.path)))?;
+                    .ok_or_else(|| file_not_found(&input.path))?;
                 (abs_path, metadata)
             };
 
-            cx.update(|_cx| {
+            if self.publish {
                 event_stream.update_fields(|update| {
                     update.locations(vec![
-                        acp::ToolCallLocation::new(abs_path.clone())
-                            .line(input.start_line.map(|line| line.max(1))),
+                        acp::ToolCallLocation::new(abs_path.clone()).line(input.first_line()),
                     ])
                 });
-            });
+            }
 
             if image_store::is_image_path(&abs_path) {
+                if event_stream.project_only {
+                    return Err(tool_content_err("代码检索仅支持文本文件"));
+                }
+                if input.ranges.is_some() {
+                    return Err(tool_content_err("ranges is only supported for text files"));
+                }
                 let bytes = futures::select! {
                     result = fs.load_bytes(&abs_path).fuse() => result.map_err(tool_content_err)?,
                     _ = event_stream.cancelled_by_user().fuse() => {
@@ -949,9 +1152,10 @@ impl AgentTool for ReadFileTool {
                 let abs_path = abs_path.clone();
                 let start_line = input.start_line;
                 let end_line = input.end_line;
+                let ranges = input.ranges.clone().unwrap_or_default();
                 async move {
                     let reader = fs.open_sync(&abs_path).await?;
-                    read_line_range_from_reader(reader, start_line, end_line)
+                    read_line_range_from_reader(reader, start_line, end_line, &ranges)
                 }
             });
 
@@ -966,12 +1170,9 @@ impl AgentTool for ReadFileTool {
                 log.record_file_read(abs_path.clone(), Some(metadata.mtime));
             });
 
-            let markdown = MarkdownCodeBlock {
-                tag: &input.path,
-                text: &result_text,
+            if self.publish {
+                input.publish_text(&result_text, &event_stream);
             }
-            .to_string();
-            event_stream.update_fields(|update| update.content(vec![markdown.into()]));
 
             Ok(result_text.into())
         })
@@ -979,11 +1180,12 @@ impl AgentTool for ReadFileTool {
 
     fn replay(
         &self,
-        input: Self::Input,
+        mut input: Self::Input,
         _output: Self::Output,
         event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Result<()> {
+        input.normalize_ranges()?;
         let project = self.project.read(cx);
         let native_path = normalize_windows_tool_path(&input.path, project.path_style(cx));
         let resolved_path = native_path.as_deref().unwrap_or(&input.path);
@@ -1001,8 +1203,7 @@ impl AgentTool for ReadFileTool {
         if let Some(abs_path) = abs_path {
             event_stream.update_fields(|update| {
                 update.locations(vec![
-                    acp::ToolCallLocation::new(abs_path)
-                        .line(input.start_line.map(|line| line.max(1))),
+                    acp::ToolCallLocation::new(abs_path).line(input.first_line()),
                 ])
             });
         }
@@ -1044,6 +1245,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/some_dir".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1071,6 +1273,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/nonexistent_file.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1102,6 +1305,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/small_file.txt".into(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1137,6 +1341,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/large_file.rs".into(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1160,6 +1365,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/large_file.rs".into(),
+                    ranges: None,
                     start_line: Some(5795),
                     end_line: None,
                 };
@@ -1200,6 +1406,7 @@ mod test {
         cx.update(|cx| {
             let input = ReadFileToolInput {
                 path: "root/small_file.rs".into(),
+                ranges: None,
                 start_line: None,
                 end_line: None,
             };
@@ -1256,6 +1463,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "foo/test.txt".into(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1289,6 +1497,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/multiline.txt".to_string(),
+                    ranges: None,
                     start_line: Some(2),
                     end_line: Some(4),
                 };
@@ -1393,6 +1602,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/multiline.txt".to_string(),
+                    ranges: None,
                     start_line: Some(0),
                     end_line: Some(2),
                 };
@@ -1410,6 +1620,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/multiline.txt".to_string(),
+                    ranges: None,
                     start_line: Some(1),
                     end_line: Some(0),
                 };
@@ -1427,6 +1638,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/multiline.txt".to_string(),
+                    ranges: None,
                     start_line: Some(3),
                     end_line: Some(2),
                 };
@@ -1523,6 +1735,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/allowed_file.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1540,6 +1753,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/.secretdir/config".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1559,6 +1773,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/.mymetadata".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1579,6 +1794,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/.mysecrets".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1598,6 +1814,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/subdir/special.privatekey".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1617,6 +1834,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/subdir/data.mysensitive".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1637,6 +1855,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/subdir/normal_file.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1655,6 +1874,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "project_root/../outside_project/sensitive_file.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1695,6 +1915,7 @@ mod test {
             tool.run(
                 ToolInput::resolved(ReadFileToolInput {
                     path: "root/secret.png".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),
@@ -1805,6 +2026,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree1/src/main.rs".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1827,6 +2049,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree1/src/secret.rs".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1849,6 +2072,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree1/tests/fixture.sql".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1871,6 +2095,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree2/lib/public.js".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1893,6 +2118,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree2/lib/private.js".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1915,6 +2141,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree2/docs/internal.md".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1938,6 +2165,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "worktree1/src/config.toml".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -1992,6 +2220,7 @@ mod test {
             tool.clone().run(
                 ToolInput::resolved(ReadFileToolInput {
                     path: "project/secret_link.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),
@@ -2051,6 +2280,7 @@ mod test {
             tool.clone().run(
                 ToolInput::resolved(ReadFileToolInput {
                     path: "project/secret_link.txt".to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 }),
@@ -2112,6 +2342,7 @@ mod test {
                 tool.clone().run(
                     ToolInput::resolved(ReadFileToolInput {
                         path: "project/secret_link.txt".to_string(),
+                        ranges: None,
                         start_line: None,
                         end_line: None,
                     }),
@@ -2171,6 +2402,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -2220,6 +2452,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: Some(2),
                     end_line: Some(3),
                 };
@@ -2267,6 +2500,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: Some(0),
                     end_line: Some(2),
                 };
@@ -2312,6 +2546,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: Some(1),
                     end_line: Some(0),
                 };
@@ -2357,6 +2592,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: Some(3),
                     end_line: Some(2),
                 };
@@ -2402,6 +2638,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: skill_md_path.to_string_lossy().into_owned(),
+                    ranges: None,
                     start_line: Some(1),
                     end_line: Some(2),
                 };
@@ -2448,6 +2685,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: path!("/etc/secret").to_string(),
+                    ranges: None,
                     start_line: None,
                     end_line: None,
                 };
@@ -2541,6 +2779,7 @@ mod test {
             .update(|cx| {
                 let input = ReadFileToolInput {
                     path: "root/long.txt".to_string(),
+                    ranges: None,
                     start_line: Some(1),
                     end_line: Some(3),
                 };
@@ -2580,6 +2819,7 @@ mod test {
                 tool.run(
                     ToolInput::resolved(ReadFileToolInput {
                         path: "root/hello.txt".to_string(),
+                        ranges: None,
                         start_line: Some(1),
                         end_line: Some(2),
                     }),
@@ -2623,6 +2863,7 @@ mod test {
             Box::new(std::io::Cursor::new(huge_line.into_bytes())),
             None,
             None,
+            &[],
         )
         .unwrap();
         assert!(out.starts_with("1\t"));
@@ -2636,6 +2877,7 @@ mod test {
             Box::new(std::io::Cursor::new(cr_data.into_bytes())),
             Some(2),
             Some(3),
+            &[],
         )
         .unwrap();
         assert_eq!(out, "2\tline2\n3\tline3\n");
@@ -2649,6 +2891,7 @@ mod test {
             Box::new(std::io::Cursor::new(many_lines.into_bytes())),
             None,
             None,
+            &[],
         )
         .unwrap();
         assert!(

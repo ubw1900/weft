@@ -66,6 +66,9 @@ pub struct DbThread {
     /// Usage of every request in each turn, summed for the conversation's cache stats.
     #[serde(default)]
     pub turn_token_usage: HashMap<acp_thread::ClientUserMessageId, language_model::TokenUsage>,
+    /// A missing entry predates cost tracking; an explicit null means pricing was unavailable.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub turn_cost_usd: HashMap<ClientUserMessageId, Option<f64>>,
     #[serde(default)]
     pub model: Option<DbLanguageModel>,
     #[serde(default)]
@@ -132,6 +135,7 @@ impl SharedThread {
             detailed_summary: None,
             request_token_usage: Default::default(),
             turn_token_usage: Default::default(),
+            turn_cost_usd: Default::default(),
             model: self.model,
             profile: None,
             subagent_context: None,
@@ -198,6 +202,8 @@ impl DbThread {
         self.request_token_usage
             .retain(|id, _| user_message_ids.contains(id));
         self.turn_token_usage
+            .retain(|id, _| user_message_ids.contains(id));
+        self.turn_cost_usd
             .retain(|id, _| user_message_ids.contains(id));
         self.codemode_store
             .retain(|(id, _)| user_message_ids.contains(id));
@@ -383,6 +389,7 @@ impl DbThread {
             },
             request_token_usage,
             turn_token_usage: HashMap::default(),
+            turn_cost_usd: HashMap::default(),
             model: thread.model,
             profile: thread.profile,
             subagent_context: None,
@@ -993,6 +1000,7 @@ mod tests {
             detailed_summary: None,
             request_token_usage: HashMap::default(),
             turn_token_usage: HashMap::default(),
+            turn_cost_usd: HashMap::default(),
             model: None,
             profile: None,
             subagent_context: None,
@@ -1295,6 +1303,7 @@ mod tests {
             allowed_tools: Some(crate::SubagentTools {
                 builtin: vec!["read_file".into(), "grep".into()],
                 mcp: false,
+                project_only: false,
             }),
             instructions: Some("Only search.".into()),
         });
@@ -1318,6 +1327,7 @@ mod tests {
             Some(crate::SubagentTools {
                 builtin: vec!["read_file".into(), "grep".into()],
                 mcp: false,
+                project_only: false,
             })
         );
         assert_eq!(context.instructions.as_deref(), Some("Only search."));

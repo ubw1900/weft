@@ -761,11 +761,25 @@ pub trait LanguageModelProviderState: 'static {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum CacheWritePrice {
+    Flat(f64),
+    ByDuration(collections::BTreeMap<String, f64>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
 pub enum LanguageModelCostInfo {
-    /// Cost per 1,000 input and output tokens
+    /// Published reference prices in USD per million tokens, not subscription charges.
     TokenCost {
+        #[serde(rename = "input")]
         input_token_cost_per_1m: f64,
+        #[serde(rename = "cache_read", skip_serializing_if = "Option::is_none")]
+        cache_read_token_cost_per_1m: Option<f64>,
+        #[serde(rename = "cache_write", skip_serializing_if = "Option::is_none")]
+        cache_write_token_cost_per_1m: Option<CacheWritePrice>,
+        #[serde(rename = "output")]
         output_token_cost_per_1m: f64,
     },
     /// Cost per request
@@ -773,6 +787,33 @@ pub enum LanguageModelCostInfo {
 }
 
 impl LanguageModelCostInfo {
+    pub fn estimate_cost_usd(&self, usage: TokenUsage) -> Option<f64> {
+        let Self::TokenCost {
+            input_token_cost_per_1m: input,
+            output_token_cost_per_1m: output,
+            cache_read_token_cost_per_1m,
+            cache_write_token_cost_per_1m,
+        } = self else {
+            // Request multipliers are not dollar prices.
+            return None;
+        };
+        let read = cache_read_token_cost_per_1m.unwrap_or(*input);
+        let write = match cache_write_token_cost_per_1m {
+            Some(CacheWritePrice::Flat(price)) => *price,
+            Some(CacheWritePrice::ByDuration(prices)) if usage.cache_creation_input_tokens > 0 => {
+                // Anthropic's prompt cache breakpoints all use the one-hour lifetime.
+                *prices.get("1h")?
+            }
+            _ => *input,
+        };
+        let cost = (usage.input_tokens as f64 * input
+            + usage.output_tokens as f64 * output
+            + usage.cache_read_input_tokens as f64 * read
+            + usage.cache_creation_input_tokens as f64 * write)
+            / 1_000_000.;
+        (cost.is_finite() && cost >= 0.).then_some(cost)
+    }
+
     pub fn to_shared_string(&self) -> SharedString {
         match self {
             LanguageModelCostInfo::RequestCost { cost_per_request } => {
@@ -782,6 +823,7 @@ impl LanguageModelCostInfo {
             LanguageModelCostInfo::TokenCost {
                 input_token_cost_per_1m,
                 output_token_cost_per_1m,
+                ..
             } => {
                 let input_cost = Self::cost_value_to_string(input_token_cost_per_1m);
                 let output_cost = Self::cost_value_to_string(output_token_cost_per_1m);
