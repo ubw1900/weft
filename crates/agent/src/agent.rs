@@ -527,7 +527,7 @@ impl LanguageModels {
         }
     }
 
-    fn model_id(model: &LanguageModel) -> AgentModelId {
+    pub fn model_id(model: &LanguageModel) -> AgentModelId {
         AgentModelId::new(format!("{}/{}", model.provider_id().0, model.id().0))
     }
 }
@@ -871,7 +871,6 @@ impl NativeAgent {
         let subagent_title = title.clone();
         let draft_prompt = thread.draft_prompt().map(Vec::from);
         let scroll_position = thread.ui_scroll_position();
-        let token_usage = thread.latest_token_usage();
         let project = thread.project.clone();
         let action_log = thread.action_log.clone();
         let prompt_capabilities_rx = thread.prompt_capabilities_rx.clone();
@@ -898,7 +897,6 @@ impl NativeAgent {
             }
             acp_thread.set_draft_prompt(draft_prompt, cx);
             acp_thread.set_ui_scroll_position(scroll_position);
-            acp_thread.update_token_usage(token_usage, cx);
             acp_thread
         });
 
@@ -907,7 +905,7 @@ impl NativeAgent {
 
         let weak = cx.weak_entity();
         let weak_thread = thread_handle.downgrade();
-        thread_handle.update(cx, |thread, cx| {
+        let token_usage = thread_handle.update(cx, |thread, cx| {
             thread.set_summarization_model(summarization_model, cx);
             thread.add_default_tools(
                 Rc::new(NativeThreadEnvironment {
@@ -926,7 +924,10 @@ impl NativeAgent {
                 skills_resolver_for_project(weak.clone(), project_id),
                 skill_body_resolver_for_project(project.clone(), self.fs.clone()),
             ));
+            thread.restore_plan_context_usage(cx);
+            thread.latest_token_usage()
         });
+        acp_thread.update(cx, |thread, cx| thread.update_token_usage(token_usage, cx));
 
         let subscriptions = vec![
             cx.subscribe(&thread_handle, Self::handle_thread_title_updated),
@@ -3739,6 +3740,22 @@ impl NativeAgentConnection {
         let agent = self.0.downgrade();
         let prepared_session_id = session_id.clone();
         self.run_turn(session_id, cx, move |thread, cx| {
+            // The submission may append a mode reminder after the plan resource.
+            let plan_build_model = match params.prompt.first() {
+                Some(acp_v2::ContentBlock::Resource(resource)) => resource
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get(PLAN_BUILD_MODEL_META))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|target| {
+                        thread
+                            .read(cx)
+                            .model()
+                            .map(LanguageModels::model_id)
+                            .filter(|model| model.as_str() == target)
+                    }),
+                _ => None,
+            };
             let content = params
                 .prompt
                 .into_iter()
@@ -3749,7 +3766,12 @@ impl NativeAgentConnection {
             log::debug!("Message content: {:?}", content);
 
             thread.update(cx, |thread, cx| {
-                thread.upsert_user_message(client_user_message_id, content.into(), cx)
+                thread.upsert_user_message(
+                    client_user_message_id,
+                    content.into(),
+                    plan_build_model,
+                    cx,
+                )
             });
             agent.update(cx, |agent, _cx| {
                 agent.mark_execution_history_prepared(&prepared_session_id)

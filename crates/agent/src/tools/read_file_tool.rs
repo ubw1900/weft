@@ -866,6 +866,17 @@ impl ReadFileTool {
         }
     }
 
+    pub(crate) fn complete_ranges(text: &str) -> Option<Vec<[usize; 2]>> {
+        let (runs, notice) = read_runs(text, &[]);
+        if !notice.is_empty()
+            || runs.is_empty()
+            || runs.iter().any(|run| run.state != ReadState::New)
+        {
+            return None;
+        }
+        Some(runs.into_iter().map(|run| [run.start, run.end]).collect())
+    }
+
     pub(crate) fn incremental_text(text: &str, previous: &[Arc<str>]) -> Option<String> {
         if previous.is_empty() {
             return None;

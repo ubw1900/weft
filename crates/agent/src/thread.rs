@@ -435,6 +435,8 @@ impl Message {
     }
 }
 
+pub const PLAN_BUILD_MODEL_META: &str = "zed.dev/plan-build-model";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub id: ClientUserMessageId,
@@ -445,6 +447,8 @@ pub struct UserMessage {
     /// Set when this message switched the thread into or out of Plan mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_mode: Option<PlanModeReminder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_build_model: Option<AgentModelId>,
 }
 
 /// Plan mode is stated in the history instead of the system prompt, so that
@@ -1544,6 +1548,41 @@ struct FrozenSystemPromptContext {
     user_agents_md: Option<SharedString>,
 }
 
+type ToolReplacements = HashMap<usize, HashMap<LanguageModelToolUseId, &'static str>>;
+
+struct PlanHistory {
+    boundary: usize,
+    target: AgentModelId,
+    replacements: ToolReplacements,
+}
+
+impl PlanHistory {
+    fn from_messages(messages: &[Arc<Message>]) -> Option<Self> {
+        let start = latest_compaction_before(messages, messages.len()).map_or(0, |(ix, _)| ix + 1);
+        let (boundary, target) = messages.iter().enumerate().skip(start).rev().find_map(
+            |(ix, message)| {
+                let Message::User(user) = &**message else {
+                    return None;
+                };
+                let target = user.plan_build_model.as_ref()?;
+                // An unanswered build followed by another prompt never handed off the history.
+                if matches!(messages.get(ix + 1).map(Arc::as_ref), Some(Message::User(_))) {
+                    return None;
+                }
+                Some((ix, target.clone()))
+            },
+        )?;
+        if start == boundary {
+            return None;
+        }
+        Some(Self {
+            boundary,
+            target,
+            replacements: plan_tool_replacements(&messages[..boundary], start),
+        })
+    }
+}
+
 pub struct Thread {
     id: acp_v2::SessionId,
     prompt_id: PromptId,
@@ -1555,6 +1594,7 @@ pub struct Thread {
     summary: Option<SharedString>,
     /// Remove only via `remove_messages_from`, which keeps `context_usage` in sync.
     messages: Vec<Arc<Message>>,
+    plan_history: Option<PlanHistory>,
     codemode_store: Vec<(ClientUserMessageId, StoreChanges)>,
     // Message count cannot detect replacements in frozen history while a successor streams.
     retained_history_revision: usize,
@@ -1734,6 +1774,7 @@ impl Thread {
             pending_summary_generation: None,
             summary: None,
             messages: Vec::new(),
+            plan_history: None,
             codemode_store: Vec::new(),
             retained_history_revision: 0,
             running_turn: None,
@@ -2118,6 +2159,7 @@ impl Thread {
             title_generation_error: None,
             pending_summary_generation: None,
             summary: db_thread.detailed_summary,
+            plan_history: PlanHistory::from_messages(&db_thread.messages),
             messages: db_thread.messages,
             codemode_store: db_thread.codemode_store,
             retained_history_revision: 0,
@@ -2280,9 +2322,30 @@ impl Thread {
         }
     }
 
+    // Restored usage may describe another model's view. Count only after registering tools.
+    pub(crate) fn restore_plan_context_usage(&mut self, cx: &App) {
+        if self.plan_history.is_some() {
+            self.reestimate_context_usage(cx);
+        }
+    }
+
+    fn rebuild_plan_history(&mut self, cx: &App) {
+        self.plan_history = PlanHistory::from_messages(&self.messages);
+        self.reestimate_context_usage(cx);
+    }
+
+    fn plan_replacements(&self, model: Option<&LanguageModel>) -> Option<&ToolReplacements> {
+        let history = self.plan_history.as_ref()?;
+        (history.target == crate::LanguageModels::model_id(model?)).then_some(&history.replacements)
+    }
+
     pub fn set_model(&mut self, model: LanguageModel, cx: &mut Context<Self>) {
         let old_usage = self.latest_token_usage();
+        let was_cleaned = self.plan_replacements(self.model()).is_some();
         self.model = ThreadModel::Ready(model.clone());
+        if was_cleaned != self.plan_replacements(Some(&model)).is_some() {
+            self.reestimate_context_usage(cx);
+        }
         let new_caps = Self::prompt_capabilities(self.model.as_model());
         let new_usage = self.latest_token_usage();
         if old_usage != new_usage {
@@ -2425,7 +2488,15 @@ impl Thread {
     /// The user's `context_window` choice, which may exceed the model's declared
     /// window, otherwise the model's context window.
     fn context_limit(&self, model: &LanguageModel) -> u64 {
-        self.context_window.unwrap_or(model.max_token_count())
+        self.context_window
+            .filter(|_| self.is_thread_model(model))
+            .unwrap_or(model.max_token_count())
+    }
+
+    fn is_thread_model(&self, model: &LanguageModel) -> bool {
+        self.model().is_some_and(|current| {
+            current.id == model.id && current.provider_id == model.provider_id
+        })
     }
 
     pub fn speed(&self) -> Option<Speed> {
@@ -2487,7 +2558,7 @@ impl Thread {
             temperature: AgentSettings::temperature_for_model(&model, cx),
             ..Default::default()
         };
-        self.extend_request_history_until(&mut request.messages, self.messages.len());
+        extend_request_history_until(&self.messages, &mut request.messages, self.messages.len(), None);
         request.messages.push(LanguageModelRequestMessage {
             role: Role::User,
             content: vec![goal::evaluation_prompt(goal).into()],
@@ -2862,26 +2933,31 @@ impl Thread {
             })
     }
 
-    fn uncompressed_agent_messages(&self) -> impl Iterator<Item = &AgentMessage> {
-        // Messages kept beside a summary don't count: their tool outputs are cut short.
-        let start_ix = latest_compaction_before(&self.messages, self.messages.len())
-            .map_or(0, |(ix, _)| ix + 1);
-        self.messages[start_ix..]
-            .iter()
-            .filter_map(|message| message.as_agent_message())
-    }
-
     pub(crate) fn file_reads_in_context<'a>(
         &'a self,
         only_path: Option<&'a str>,
     ) -> impl Iterator<Item = (&'a str, Arc<str>)> {
-        self.uncompressed_agent_messages().flat_map(move |message| {
+        // Messages kept beside a summary don't count: their tool outputs are cut short.
+        let start_ix = latest_compaction_before(&self.messages, self.messages.len())
+            .map_or(0, |(ix, _)| ix + 1);
+        let replacements = self.plan_replacements(self.model());
+        let agents = self.messages.iter().enumerate().skip(start_ix).filter_map(
+            move |(ix, message)| {
+                Some((
+                    message.as_agent_message()?,
+                    replacements.and_then(|map| map.get(&ix)),
+                ))
+            },
+        );
+        agents.flat_map(move |(message, replaced)| {
             message.content.iter().filter_map(move |content| {
                 let AgentMessageContent::ToolUse(tool_use) = content else {
                     return None;
                 };
                 let result = message.tool_results.get(&tool_use.id)?;
-                if result.is_error {
+                if result.is_error
+                    || replaced.is_some_and(|ids| ids.contains_key(&tool_use.id))
+                {
                     return None;
                 }
                 let [LanguageModelToolResultContent::Text(text)] = result.content.as_slice() else {
@@ -2997,11 +3073,6 @@ impl Thread {
             .fold(TokenUsage::default(), |total, usage| total + *usage)
     }
 
-    fn update_token_usage(&mut self, update: language_model::TokenUsage, cx: &mut Context<Self>) {
-        self.accumulate_token_usage(update);
-        self.record_request_usage(update, cx);
-    }
-
     /// Records that the last request overflowed the model's context window so
     /// the token usage indicator reports `Exceeded` instead of the stale usage
     /// from the last successful request. Providers don't report usage for
@@ -3017,13 +3088,22 @@ impl Thread {
                 input_tokens,
                 ..Default::default()
             },
+            true,
             cx,
         );
     }
 
-    fn record_request_usage(&mut self, usage: language_model::TokenUsage, cx: &mut Context<Self>) {
-        self.context_usage = Some(usage);
-        self.context_usage_messages_len = self.messages.len();
+    fn record_request_usage(
+        &mut self,
+        usage: TokenUsage,
+        same_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Usage for a request still streaming during a model change belongs to the old view.
+        if same_history {
+            self.context_usage = Some(usage);
+            self.context_usage_messages_len = self.messages.len();
+        }
         let Some(last_user_message) = self.last_user_message() else {
             return;
         };
@@ -3050,13 +3130,13 @@ impl Thread {
             return Err(anyhow!("Message not found"));
         };
 
-        self.remove_messages_from(position);
+        self.remove_messages_from(position, cx);
         self.clear_summary();
         cx.notify();
         Ok(())
     }
 
-    fn remove_messages_from(&mut self, ix: usize) {
+    fn remove_messages_from(&mut self, ix: usize, cx: &App) {
         let ix = ix.min(self.messages.len());
         for message in self.messages.drain(ix..) {
             match &*message {
@@ -3069,8 +3149,19 @@ impl Thread {
                 Message::Agent(_) | Message::Resume | Message::Compaction(_) => {}
             }
         }
-        self.context_usage = context_usage_from_history(&self.messages, &self.request_token_usage);
-        self.context_usage_messages_len = self.messages.len();
+        if self
+            .plan_history
+            .as_ref()
+            .is_none_or(|history| ix <= history.boundary + 1)
+        {
+            self.plan_history = PlanHistory::from_messages(&self.messages);
+        }
+        if self.plan_history.is_some() {
+            self.reestimate_context_usage(cx);
+        } else {
+            self.context_usage = context_usage_from_history(&self.messages, &self.request_token_usage);
+            self.context_usage_messages_len = self.messages.len();
+        }
     }
 
     pub fn latest_request_token_usage(&self) -> Option<language_model::TokenUsage> {
@@ -3134,13 +3225,29 @@ impl Thread {
         )
     }
 
+    // A model change can restore omitted results. Only replace the live estimate, not billed usage.
+    fn reestimate_context_usage(&mut self, cx: &App) {
+        self.context_usage = Some(TokenUsage {
+            input_tokens: self.estimated_request_tokens(cx),
+            ..Default::default()
+        });
+        self.context_usage_messages_len = self.messages.len();
+    }
+
     /// Estimated size of a request sent now, including the system prompt and tools.
     fn estimated_request_tokens(&self, cx: &App) -> u64 {
         let tools = self.enabled_tools(cx);
         let messages =
             self.build_request_messages(tools.keys().cloned().collect(), self.model(), cx);
+        Self::estimate_input_tokens(&messages, &tools)
+    }
+
+    fn estimate_input_tokens(
+        messages: &[LanguageModelRequestMessage],
+        tools: &BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    ) -> u64 {
         let mut texts = Vec::new();
-        for message in &messages {
+        for message in messages {
             for content in &message.content {
                 match content {
                     MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
@@ -3194,44 +3301,6 @@ impl Thread {
         cut_ix
     }
 
-    /// End of the history a compaction of `messages[..end_ix]` sends to be summarized: all of
-    /// it, which reuses the prompt cache, while the summary still fits in the window beside it;
-    /// otherwise only what precedes the messages kept as text.
-    fn compaction_request_end_ix(
-        &self,
-        end_ix: usize,
-        cut_ix: usize,
-        model: &LanguageModel,
-        cx: &App,
-    ) -> usize {
-        let fits = self.input_token_capacity().is_none_or(|capacity| {
-            let context_tokens = self
-                .estimated_context_tokens()
-                .unwrap_or_else(|| self.estimated_request_tokens(cx));
-            let unsent_tokens: u64 = self.messages[end_ix..]
-                .iter()
-                .map(|message| estimated_message_tokens(message))
-                .sum();
-            let prompt_tokens = estimated_tokens([COMPACTION_PROMPT.len()]);
-            let reserve = model
-                .max_output_tokens()
-                .map_or(COMPACTION_RESERVE_MIN, |limit| {
-                    limit.min(COMPACTION_RESERVE_MIN)
-                });
-            context_tokens
-                .saturating_sub(unsent_tokens)
-                .saturating_add(prompt_tokens)
-                <= capacity.saturating_sub(reserve)
-        });
-        if fits {
-            return end_ix;
-        }
-        // Always summarize at least one new message.
-        let start_ix =
-            latest_compaction_before(&self.messages, end_ix).map_or(0, |(ix, _)| ix + 1);
-        cut_ix.max(start_ix + 1).min(end_ix)
-    }
-
     /// The request summarizing `messages[..end_ix]`, and the first message kept as text.
     fn prepare_compaction(
         &mut self,
@@ -3242,8 +3311,7 @@ impl Thread {
             .compaction_model(cx)
             .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
         let cut_ix = self.compaction_cut_ix(end_ix);
-        let request_end_ix = self.compaction_request_end_ix(end_ix, cut_ix, &model, cx);
-        let request = self.build_compaction_request(request_end_ix, &model, cx);
+        let request = self.build_compaction_request(end_ix, cut_ix, &model, cx);
         self.begin_request_usage(&model);
         Ok((model, request, cut_ix))
     }
@@ -3297,7 +3365,11 @@ impl Thread {
     }
 
     pub fn latest_token_usage(&self) -> Option<acp_thread::TokenUsage> {
-        let usage = self.latest_request_token_usage()?;
+        let usage = if self.plan_history.is_some() {
+            self.context_usage
+        } else {
+            self.latest_request_token_usage()
+        }?;
         let model = self.model()?;
         let input_tokens = total_input_tokens(usage);
 
@@ -3399,7 +3471,7 @@ impl Thread {
         let content = content.into_iter().map(Into::into).collect::<Arc<_>>();
         log::debug!("Thread::send content: {:?}", content);
 
-        self.upsert_user_message(id, content, cx);
+        self.upsert_user_message(id, content, None, cx);
 
         self.send_existing(cx)
     }
@@ -3408,6 +3480,7 @@ impl Thread {
         &mut self,
         id: ClientUserMessageId,
         content: Arc<[UserMessageContent]>,
+        plan_build_model: Option<AgentModelId>,
         cx: &mut Context<Self>,
     ) {
         let mut reminders = Vec::new();
@@ -3447,17 +3520,38 @@ impl Thread {
                 PlanModeReminder::Entered(self.plan_mode_reminder(cx))
             }
         });
+        let plan_build_model = plan_build_model.filter(|_| {
+            matches!(
+                content.first(),
+                Some(UserMessageContent::Mention {
+                    uri: MentionUri::Plan { .. },
+                    ..
+                })
+            )
+        });
+        let ix = existing_ix.unwrap_or(self.messages.len());
+        let rebuild = match &self.plan_history {
+            Some(history) if ix == history.boundary => {
+                plan_build_model.as_ref() != Some(&history.target)
+            }
+            Some(history) => plan_build_model.is_some() || ix <= history.boundary + 1,
+            None => plan_build_model.is_some(),
+        };
         let message = Arc::new(Message::User(UserMessage {
             id,
             content,
             system_reminder: (!reminders.is_empty()).then(|| reminders.join("\n\n")),
             plan_mode,
+            plan_build_model,
         }));
         if let Some(existing) = existing_ix.and_then(|ix| self.messages.get_mut(ix)) {
             *existing = message;
             self.retained_history_revision += 1;
         } else {
             self.messages.push(message);
+        }
+        if rebuild {
+            self.rebuild_plan_history(cx);
         }
         cx.notify();
     }
@@ -3596,7 +3690,7 @@ impl Thread {
             .into_iter()
             .map(|block| UserMessageContent::from_content_block(block, path_style))
             .collect::<Result<Arc<_>>>()?;
-        self.upsert_user_message(id, content, cx);
+        self.upsert_user_message(id, content, None, cx);
         Ok(())
     }
 
@@ -3680,7 +3774,7 @@ impl Thread {
                             Ok(CompletionError::Refusal(_)) => {
                                 event_stream.send_stop(acp_v2::StopReason::Refusal);
                                 _ = this
-                                    .update(cx, |this, _| this.remove_messages_from(message_ix));
+                                    .update(cx, |this, cx| this.remove_messages_from(message_ix, cx));
                             }
                             Ok(CompletionError::MaxTokens) => {
                                 event_stream.send_stop(acp_v2::StopReason::MaxTokens);
@@ -3860,6 +3954,7 @@ impl Thread {
                             Ok(event) => {
                                 match this.handle_completion_event(
                                     event,
+                                    &model,
                                     event_stream,
                                     cancellation_rx.clone(),
                                     cx,
@@ -4231,7 +4326,7 @@ impl Thread {
                         (insertion_ix.min(this.messages.len()), None)
                     }
                     CompactionInsertion::Manual { marker_id } => {
-                        this.upsert_user_message(marker_id.clone(), Arc::from([]), cx);
+                        this.upsert_user_message(marker_id.clone(), Arc::from([]), None, cx);
                         (this.messages.len(), Some(marker_id))
                     }
                 };
@@ -4246,6 +4341,7 @@ impl Thread {
                 // The compaction states the mode for the messages after it, which
                 // the next request sends anew.
                 clear_plan_mode_reminders(&mut this.messages[position + 1..]);
+                this.plan_history = PlanHistory::from_messages(&this.messages);
                 this.context_usage = None;
                 // No request follows a manual compaction, so estimate the compacted
                 // context until the next response reports its actual usage.
@@ -4353,6 +4449,13 @@ impl Thread {
                 .insert(tool_result.tool_use_id.clone(), tool_result);
             *message = Arc::new(Message::Agent(agent_message));
             this.retained_history_revision += 1;
+            if this
+                .plan_history
+                .as_ref()
+                .is_some_and(|history| owning_message_ix < history.boundary)
+            {
+                this.rebuild_plan_history(cx);
+            }
             this.clear_summary();
             cx.notify();
         })?;
@@ -4418,6 +4521,7 @@ impl Thread {
     fn handle_completion_event(
         &mut self,
         event: LanguageModelCompletionEvent,
+        model: &LanguageModel,
         event_stream: &ThreadEventStream,
         cancellation_rx: watch::Receiver<bool>,
         cx: &mut Context<Self>,
@@ -4467,7 +4571,10 @@ impl Thread {
                 ));
             }
             UsageUpdate(usage) => {
-                self.update_token_usage(usage, cx);
+                self.accumulate_token_usage(usage);
+                let same_history = self.plan_replacements(Some(model)).is_some()
+                    == self.plan_replacements(self.model()).is_some();
+                self.record_request_usage(usage, same_history, cx);
             }
             Stop(StopReason::Refusal(details)) => {
                 return Err(CompletionError::Refusal(details).into());
@@ -4895,7 +5002,12 @@ impl Thread {
             ..Default::default()
         };
 
-        self.extend_request_history_until(&mut request.messages, self.messages.len());
+        extend_request_history_until(
+            &self.messages,
+            &mut request.messages,
+            self.messages.len(),
+            self.plan_replacements(Some(&model)),
+        );
 
         request.messages.push(LanguageModelRequestMessage {
             role: Role::User,
@@ -5465,6 +5577,7 @@ impl Thread {
             available_tools,
             self.messages.len(),
             conversation_model,
+            self.plan_replacements(conversation_model),
             cx,
         );
 
@@ -5480,6 +5593,7 @@ impl Thread {
         available_tools: Vec<SharedString>,
         end_ix: usize,
         conversation_model: Option<&LanguageModel>,
+        replacements: Option<&ToolReplacements>,
         cx: &App,
     ) -> Vec<LanguageModelRequestMessage> {
         let end_ix = end_ix.min(self.messages.len());
@@ -5492,7 +5606,7 @@ impl Thread {
             cache: false,
             reasoning_details: None,
         }];
-        self.extend_request_history_until(&mut messages, end_ix);
+        extend_request_history_until(&self.messages, &mut messages, end_ix, replacements);
 
         // Also mark the tail of the previous request: the message right before
         // the latest assistant reply. Its prefix is already cached, and the
@@ -5757,14 +5871,6 @@ impl Thread {
         )
     }
 
-    fn extend_request_history_until(
-        &self,
-        request_messages: &mut Vec<LanguageModelRequestMessage>,
-        end_ix: usize,
-    ) {
-        extend_request_history_until(&self.messages, request_messages, end_ix);
-    }
-
     fn compaction_message_target_ix(&self, cx: &App) -> Option<usize> {
         if !self.auto_compaction_enabled(cx) {
             return None;
@@ -5830,15 +5936,14 @@ impl Thread {
     fn build_compaction_request(
         &self,
         end_ix: usize,
+        cut_ix: usize,
         model: &LanguageModel,
         cx: &App,
     ) -> LanguageModelRequest {
         // When compacting with the thread's own model, mirror a regular turn's
         // system prompt, tools, and thinking settings so the request reuses the
         // provider's cached prompt prefix instead of resending history uncached.
-        let shares_prompt_prefix = self.model().is_some_and(|thread_model| {
-            thread_model.id == model.id && thread_model.provider_id == model.provider_id
-        });
+        let shares_prompt_prefix = self.is_thread_model(model);
         let tools = if shares_prompt_prefix {
             match self.running_turn.as_ref() {
                 Some(turn) => turn.tools.clone(),
@@ -5848,17 +5953,72 @@ impl Thread {
             BTreeMap::new()
         };
 
-        let mut request = LanguageModelRequest {
+        let replacements = self.plan_replacements(Some(model));
+        let build_messages = |end| {
+            let mut messages = self.build_request_messages_until(
+                tools.keys().cloned().collect(),
+                end,
+                None,
+                replacements,
+                cx,
+            );
+            messages.push(LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![COMPACTION_PROMPT.into()],
+                cache: false,
+                reasoning_details: None,
+            });
+            messages
+        };
+        let capacity = if shares_prompt_prefix {
+            self.input_token_capacity().unwrap_or(model.max_input_tokens())
+        } else {
+            model.max_input_tokens().min(model.max_token_count())
+        };
+        let reserve = model
+            .max_output_tokens()
+            .unwrap_or(COMPACTION_RESERVE_MIN)
+            .min(COMPACTION_RESERVE_MIN);
+        let mut messages = build_messages(end_ix);
+        // The thread's reported usage is only comparable when both requests see the same history.
+        let reported = if shares_prompt_prefix && self.plan_history.is_none() {
+            self.estimated_context_tokens()
+        } else {
+            None
+        };
+        let input_tokens = |end: usize, messages: &[LanguageModelRequestMessage]| {
+            if let Some(tokens) = reported {
+                let unsent: u64 = self.messages[end..]
+                    .iter()
+                    .map(|message| estimated_message_tokens(message))
+                    .sum();
+                tokens.saturating_sub(unsent)
+            } else {
+                Self::estimate_input_tokens(messages, &tools)
+            }
+        };
+        let mut used = input_tokens(end_ix, &messages);
+        let prompt = if reported.is_some() {
+            estimated_tokens([COMPACTION_PROMPT.len()])
+        } else {
+            0
+        };
+        if used.saturating_add(prompt) > capacity.saturating_sub(reserve) {
+            // Omit the text retained alongside the summary, but summarize at least one new message.
+            let start = latest_compaction_before(&self.messages, end_ix).map_or(0, |(ix, _)| ix + 1);
+            let shorter_end = cut_ix.max(start + 1).min(end_ix);
+            if shorter_end < end_ix {
+                messages = build_messages(shorter_end);
+                used = input_tokens(shorter_end, &messages);
+            }
+        }
+
+        LanguageModelRequest {
             thread_id: Some(self.id.to_string()),
             prompt_id: Some(self.prompt_id.to_string()),
             intent: Some(CompletionIntent::ThreadContextSummarization),
             temperature: AgentSettings::temperature_for_model(&model, cx),
-            messages: self.build_request_messages_until(
-                tools.keys().cloned().collect(),
-                end_ix,
-                None,
-                cx,
-            ),
+            messages,
             tools: Self::request_tools(&tools),
             // Changing tool choice can invalidate the cached prefix. Ask for text
             // only in the compaction prompt instead.
@@ -5874,25 +6034,9 @@ impl Thread {
             } else {
                 None
             },
-            // Messages from `end_ix` on aren't sent, which leaves room for the summary.
-            max_output_tokens: self.estimated_context_tokens().and_then(|tokens| {
-                let unsent_tokens: u64 = self.messages[end_ix.min(self.messages.len())..]
-                    .iter()
-                    .map(|message| estimated_message_tokens(message))
-                    .sum();
-                self.output_tokens_left(model, tokens.saturating_sub(unsent_tokens))
-            }),
+            max_output_tokens: self.output_tokens_left(model, used),
             ..Default::default()
-        };
-
-        request.messages.push(LanguageModelRequestMessage {
-            role: Role::User,
-            content: vec![COMPACTION_PROMPT.into()],
-            cache: false,
-            reasoning_details: None,
-        });
-
-        request
+        }
     }
 
     pub fn to_markdown(&self) -> String {
@@ -6169,24 +6313,118 @@ pub(crate) fn messages_to_markdown(messages: &[Arc<Message>]) -> String {
     markdown
 }
 
+fn plan_tool_replacements(messages: &[Arc<Message>], start: usize) -> ToolReplacements {
+    let mut replacements = ToolReplacements::default();
+    let mut queries = HashSet::default();
+    let mut reads = HashMap::<&str, Vec<Vec<[usize; 2]>>>::default();
+    for (ix, message) in messages.iter().enumerate().skip(start).rev() {
+        let Some(message) = message.as_agent_message() else {
+            continue;
+        };
+        for content in message.content.iter().rev() {
+            let AgentMessageContent::ToolUse(call) = content else {
+                continue;
+            };
+            let Some(result) = message.tool_results.get(&call.id) else {
+                continue;
+            };
+            if result.is_error || result.tool_name != call.name || !call.is_input_complete {
+                continue;
+            }
+            if result.is_content_empty() {
+                replacements
+                    .entry(ix)
+                    .or_insert_with(HashMap::default)
+                    .insert(call.id.clone(), "[empty]");
+                continue;
+            }
+            let [LanguageModelToolResultContent::Text(text)] = result.content.as_slice() else {
+                continue;
+            };
+            let notice = match recorded_tool_name(&call.name) {
+                ReadFileTool::NAME => {
+                    let language_model::LanguageModelToolUseInput::Json(input) = &call.input else {
+                        continue;
+                    };
+                    let Some(path) = input.get("path").and_then(|value| value.as_str()) else {
+                        continue;
+                    };
+                    let Some(ranges) = ReadFileTool::complete_ranges(text) else {
+                        // A reference can depend on the earlier copy, not a later revision.
+                        if text.lines().any(|line| line.starts_with("[IN_CONTEXT] ")) {
+                            reads.remove(path);
+                        }
+                        continue;
+                    };
+                    let newer = reads.entry(path).or_default();
+                    if !newer.iter().any(|read| {
+                        ranges.iter().all(|[start, end]| {
+                            read.iter().any(|[first, last]| first <= start && end <= last)
+                        })
+                    }) {
+                        newer.push(ranges);
+                        continue;
+                    }
+                    "[superseded by later read]"
+                }
+                // Search hints use display paths, which may not match the original read path.
+                LowCostCodeSearchTool::NAME => {
+                    if text.lines().any(|line| line.starts_with("[IN_CONTEXT] ")) {
+                        reads.clear();
+                    }
+                    continue;
+                }
+                GrepTool::NAME | FindPathTool::NAME => {
+                    if call.name.as_ref() == GrepTool::NAME
+                        && (text.contains(" [already read]") || text.contains(" [unread: "))
+                    {
+                        reads.clear();
+                    }
+                    if queries.insert((&call.name, &call.input, text)) {
+                        continue;
+                    }
+                    "[duplicate query result]"
+                }
+                _ => continue,
+            };
+            if notice.len() < text.len() {
+                replacements
+                    .entry(ix)
+                    .or_insert_with(HashMap::default)
+                    .insert(call.id.clone(), notice);
+            }
+        }
+    }
+    replacements
+}
+
 fn extend_request_history_until(
     messages: &[Arc<Message>],
     request_messages: &mut Vec<LanguageModelRequestMessage>,
     end_ix: usize,
+    replacements: Option<&ToolReplacements>,
 ) {
     let end_ix = end_ix.min(messages.len());
-    let Some((compaction_ix, info)) = latest_compaction_before(messages, end_ix) else {
-        for message in &messages[..end_ix] {
-            request_messages.extend(message.to_request());
-        }
-        return;
+    let start_ix = if let Some((compaction_ix, info)) = latest_compaction_before(messages, end_ix) {
+        let kept_start_ix = compaction_ix.saturating_sub(info.kept_messages());
+        let recent = recent_text(&messages[kept_start_ix..compaction_ix]);
+        request_messages.extend(info.to_request(&recent));
+        compaction_ix + 1
+    } else {
+        0
     };
-
-    let kept_start_ix = compaction_ix.saturating_sub(info.kept_messages());
-    let recent = recent_text(&messages[kept_start_ix..compaction_ix]);
-    request_messages.extend(info.to_request(&recent));
-    for message in &messages[compaction_ix + 1..end_ix] {
-        request_messages.extend(message.to_request());
+    for (ix, message) in messages[..end_ix].iter().enumerate().skip(start_ix) {
+        let mut parts = message.to_request();
+        if let Some(notices) = replacements.and_then(|map| map.get(&ix)) {
+            for content in parts.iter_mut().flat_map(|part| &mut part.content) {
+                if let MessageContent::ToolResult(result) = content
+                    && let Some(notice) = notices.get(&result.tool_use_id)
+                {
+                    result.content = vec![(*notice).into()];
+                }
+            }
+        }
+        request_messages.extend(parts);
     }
 }
 
@@ -6277,7 +6515,7 @@ pub fn build_thread_title_request(
         temperature,
         ..Default::default()
     };
-    extend_request_history_until(messages, &mut request.messages, messages.len());
+    extend_request_history_until(messages, &mut request.messages, messages.len(), None);
     request.messages.push(LanguageModelRequestMessage {
         role: Role::User,
         content: vec![SUMMARIZE_THREAD_PROMPT.into()],
@@ -8214,7 +8452,7 @@ mod tests {
             let request = requests.last().expect("conversation request");
             let first_message = request.messages.first().expect("system message");
             assert_eq!(first_message.role, Role::System);
-            let compaction_request = thread.build_compaction_request(0, &gpt, cx);
+            let compaction_request = thread.build_compaction_request(0, 0, &gpt, cx);
             let original = compaction_request.messages.first().expect("system message");
             assert!(!original.string_contents().contains("Extra system rule"));
             assert_eq!(
@@ -8305,6 +8543,7 @@ mod tests {
             content: vec![UserMessageContent::Text(text.to_string())].into(),
             system_reminder: None,
             plan_mode: None,
+            plan_build_model: None,
         }))
     }
 
@@ -8626,7 +8865,7 @@ mod tests {
                 );
                 assert_eq!(
                     thread
-                        .build_compaction_request(2, &model, cx)
+                        .build_compaction_request(2, 2, &model, cx)
                         .max_output_tokens,
                     Some(27_201)
                 );
@@ -9053,6 +9292,7 @@ mod tests {
                     content: Arc::from([]),
                     system_reminder: None,
                     plan_mode: None,
+                    plan_build_model: None,
                 })));
                 thread.messages.push(summary_compaction("summary"));
                 thread.replay(cx)

@@ -294,6 +294,7 @@ impl DbThread {
                         content: Arc::from(content),
                         system_reminder: None,
                         plan_mode: None,
+                        plan_build_model: None,
                     })
                 }
                 language_model::Role::Assistant => {
@@ -847,6 +848,7 @@ mod tests {
                 content: Arc::from([]),
                 system_reminder: None,
                 plan_mode: None,
+                plan_build_model: None,
             })));
         }
 

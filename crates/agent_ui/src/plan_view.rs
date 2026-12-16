@@ -183,13 +183,13 @@ impl ThreadView {
             let document = PlanDocument::parse(&fs.load(&path).await?)?;
             this.update_in(cx, |this, window, cx| {
                 let write = AgentProfileId(builtin_profiles::WRITE.into());
+                let previous_model = thread.read(cx).model().cloned();
                 thread.update(cx, |thread, cx| {
                     // `set_profile` may swap to the profile's default model; the
                     // model the user picked for this thread is restored afterwards.
-                    let model = thread.model().cloned();
                     thread.set_profile(write.clone(), cx);
-                    if let Some(model) = model {
-                        thread.set_model(model, cx);
+                    if let Some(model) = &previous_model {
+                        thread.set_model(model.clone(), cx);
                     }
                     thread.save_default_profile(cx);
                 });
@@ -212,17 +212,25 @@ impl ThreadView {
                     abs_path: path.clone(),
                     name: if name.is_empty() { document.title() } else { name }.to_string(),
                 };
-                let message = acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                let mut resource = acp_v2::EmbeddedResource::new(
                     acp_v2::EmbeddedResourceResource::TextResourceContents(
                         acp_v2::TextResourceContents::new(
                             build_message(&path, &document),
                             uri.to_uri().to_string(),
                         ),
                     ),
-                ));
+                );
+                if let (Some(before), Some(after)) = (previous_model, thread.read(cx).model())
+                    && (before.provider_id != after.provider_id || before.id != after.id)
+                {
+                    resource = resource.meta(acp_v2::Meta::from_iter([(
+                        agent::PLAN_BUILD_MODEL_META.into(),
+                        agent::LanguageModels::model_id(after).as_str().into(),
+                    )]));
+                }
                 let contents = cx.spawn(async move |_, _| {
                     let _guard = guard;
-                    Ok(Some((vec![message], Vec::new())))
+                    Ok(Some((vec![acp_v2::ContentBlock::Resource(resource)], Vec::new())))
                 });
                 this.send_content(contents, false, window, cx);
             })

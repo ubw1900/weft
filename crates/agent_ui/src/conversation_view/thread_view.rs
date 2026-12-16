@@ -16350,7 +16350,7 @@ impl ThreadView {
                                 .group_hover(DIFF_PREVIEW_GROUP, |style| style.opacity(0.65))
                                 .hover(|style| style.opacity(1.))
                                 .focus_visible(|style| style.opacity(1.))
-                                .child(Icon::new(icon).size(IconSize::Small))
+                                .child(Icon::new(icon).size(IconSize::Medium))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     editor.update(cx, |editor, cx| {
