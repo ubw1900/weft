@@ -43,7 +43,7 @@ pub(crate) enum GrepBody {
 pub(crate) struct GrepResults {
     pub files: Vec<GrepFile>,
     file_count: usize,
-    /// Matching lines shown in content mode, or matching lines counted in count mode.
+    /// Matching lines shown in content mode.
     pub total: usize,
     pub has_more: bool,
     pub lines_truncated: bool,
@@ -57,7 +57,7 @@ pub(crate) struct GrepFile {
     pub file_name: SharedString,
     pub dir: SharedString,
     pub read_ranges: Option<SharedString>,
-    pub first_line: Option<u32>,
+    pub first_line: u32,
     pub count: usize,
     pub lines: Option<GrepLines>,
 }
@@ -195,7 +195,7 @@ fn summary(body: &GrepBody, mode: GrepOutputMode) -> Option<SharedString> {
             };
             Some(
                 match mode {
-                    GrepOutputMode::Content | GrepOutputMode::Count => {
+                    GrepOutputMode::Content => {
                         let file_count = results.file_count;
                         format!("{}{more} 处匹配 · {file_count} 个文件", results.total)
                     }
@@ -317,7 +317,7 @@ fn parse_results(text: &str, params: &GrepToolInput, include_details: bool) -> O
                 let first_line = first_line?;
                 results.total += match_count;
                 if include_details {
-                    let mut file = GrepFile::new(path, Some(first_line), match_count);
+                    let mut file = GrepFile::new(path, first_line, match_count);
                     if !read_ranges.is_empty() {
                         file.read_ranges = Some(read_ranges.join("、").into());
                     }
@@ -327,19 +327,13 @@ fn parse_results(text: &str, params: &GrepToolInput, include_details: bool) -> O
             }
             results.file_count = paths.len();
         }
-        mode @ (GrepOutputMode::FilesWithMatches | GrepOutputMode::Count) => {
+        GrepOutputMode::FilesWithMatches => {
             for line in entries.split('\n') {
                 let (path, number) = line.rsplit_once(':')?;
+                let first_line = number.parse::<u32>().ok()?;
                 results.file_count += 1;
-                let (first_line, count) = if mode == GrepOutputMode::Count {
-                    let count = number.parse::<usize>().ok()?;
-                    results.total += count;
-                    (None, count)
-                } else {
-                    (Some(number.parse::<u32>().ok()?), 0)
-                };
                 if include_details {
-                    results.files.push(GrepFile::new(path, first_line, count));
+                    results.files.push(GrepFile::new(path, first_line, 0));
                 }
             }
         }
@@ -349,7 +343,7 @@ fn parse_results(text: &str, params: &GrepToolInput, include_details: bool) -> O
 }
 
 impl GrepFile {
-    fn new(path: &str, first_line: Option<u32>, count: usize) -> Self {
+    fn new(path: &str, first_line: u32, count: usize) -> Self {
         let (dir, file_name) = path.rsplit_once('/').unwrap_or(("", path));
         Self {
             path: path.to_string().into(),

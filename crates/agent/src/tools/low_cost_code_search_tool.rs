@@ -94,9 +94,11 @@ Search:
   behavior to identify likely search terms and directories. Use find_path or list_directory if needed.
 - Batch independent searches and reads in one response. Reuse earlier reads and avoid equivalent searches.
 - Use targeted grep for missing links. Prefer literal matches for exact names and narrow by path or glob.
-  Use `files_with_matches` for file locations alone and `count` to compare matching-line totals.
-  To trace code, go straight to `content` and use the suggested line ranges for read_file.
-  Try related names or widen the scope if evidence is missing.
+  Use `files_with_matches` for file locations alone. To trace code, go straight to `content`.
+  In content mode, set rankBy in English to describe the trigger, object and intended behavior, even
+  for exact symbols or one file. Use the suggested line ranges for read_file.
+  Omit rankBy for `files_with_matches` or when every match matters; follow every nextOffset for exhaustive searches.
+  Ranked results can omit matches. Try related names or widen the scope if evidence is missing.
 - Follow callers, dependencies and configuration only when needed for the task. Check that the
   selected source shows each required connection, including the exact edit sites for a change.
   Stop once the request is covered. Do not recheck verified ranges or search for unrelated callers.

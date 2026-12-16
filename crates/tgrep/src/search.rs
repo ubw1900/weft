@@ -45,7 +45,6 @@ pub enum SearchOutputMode {
     #[default]
     Content,
     FilesWithMatches,
-    Count,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -188,7 +187,6 @@ impl<'a> PreparedSearch<'a> {
                 }
                 SearchOutputMode::Content => request.max_count,
                 SearchOutputMode::FilesWithMatches => Some(1),
-                SearchOutputMode::Count => None,
             },
             ..MatchOptions::default()
         };
@@ -340,7 +338,7 @@ impl<'a> PreparedSearch<'a> {
                 };
                 let file_entries = match self.request.output_mode {
                     SearchOutputMode::Content => file.matched_lines,
-                    SearchOutputMode::FilesWithMatches | SearchOutputMode::Count => 1,
+                    SearchOutputMode::FilesWithMatches => 1,
                 };
                 let skip = (self.request.offset - skipped_entries).min(file_entries);
                 skipped_entries += skip;
@@ -526,11 +524,9 @@ impl<'a> PreparedSearch<'a> {
                             }
                         }
                     } else if self.matcher.is_match(&line_text)? {
-                        first_match_line.get_or_insert(line.idx + 1);
-                        matched_lines += 1;
-                        if max_count.is_some_and(|max| matched_lines >= max) {
-                            return Ok(false);
-                        }
+                        first_match_line = Some(line.idx + 1);
+                        matched_lines = 1;
+                        return Ok(false);
                     }
                     Ok(true)
                 })
@@ -821,11 +817,7 @@ mod tests {
 
         for pattern in patterns {
             for ignore_case in [false, true] {
-                for output_mode in [
-                    SearchOutputMode::Content,
-                    SearchOutputMode::FilesWithMatches,
-                    SearchOutputMode::Count,
-                ] {
+                for output_mode in [SearchOutputMode::Content, SearchOutputMode::FilesWithMatches] {
                     for context_lines in [0, 1, 2, 3] {
                         if output_mode != SearchOutputMode::Content && context_lines > 0 {
                             continue;

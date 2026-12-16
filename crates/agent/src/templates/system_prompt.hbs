@@ -35,7 +35,7 @@ Lead with the answer:
 - Search project contents with `grep`, not shell commands.
 {{/if}}
 - Reserve terminal searches for unreachable files, git history, or filtering command output. When using `grep` for known names, search only those; for definitions include the declaration keyword (`fn name\b`). Otherwise join likely synonyms with `|` and set `ignoreCase`.
-- For `grep`, choose `outputMode` by intent: `files_with_matches` when only file locations matter, `count` to compare matching-line totals across files. Go straight to `content` for definitions, implementations or call sites.
+- For `grep`, use `files_with_matches` when only file locations matter. Go straight to `content` for definitions, implementations or call sites.
 - Use `read_file` for direct project file reads and `find_path` to find paths by name, not with terminal commands such as `cat`, `sed`, `find`, `Get-Content`, or `Get-ChildItem -Recurse`. Use the terminal only to view lines too long for `read_file`.
 - For `read_file` after `grep`, start with the suggested ranges, narrowing to exclude unrelated code. Expand only for specific missing control flow or dependencies, never for padding. Read separate sections of one file together with `ranges`, skipping unneeded gaps and previously read lines unless rechecking them.
 - Search again only for missing evidence whose location is unknown, never just to obtain bounds. For direct `grep` lookups, combine related patterns with `|` when practical. Verify necessary callers and callees, then stop.

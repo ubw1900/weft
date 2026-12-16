@@ -36,12 +36,13 @@ use util::rel_path::RelPath;
 /// Searches file contents in the project for a regex or literal text.
 ///
 /// - Local file contents only, not paths. Respects `.gitignore`, includes hidden files, skips binary files and files over 64 MiB. Narrow with `path` or `glob`.
-/// - For exhaustive searches (all callers, bulk edits, deletion or migration checks, impact audits), narrow the scope, use boundaries (`\b`) or qualifiers, omit `rankBy` and follow every `nextOffset`.
+/// - `pattern` selects matches; `rankBy` selects which to show. In `content` mode use `rankBy` even for exact symbols, one file or alternatives joined by `|`. Specify definitions, tests or examples when wanted.
+/// - Omit `rankBy` only for `files_with_matches` or exhaustive searches where one missed match matters (deletion/migration checks, bulk edits, all callers, impact audits). Use boundaries (`\b`) or qualifiers and follow every `nextOffset`.
 /// - With `rankBy`, up to 10 matching lines stay in search order with reading hints. Otherwise the first 20,000 matching lines compete across files for up to 10 chunks per page, grouped by file in order of first appearance. Low scores are dropped even on later pages; never infer completeness.
-/// - With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count.
+/// - Results show a path and `N: text` per match. With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count. Use suggested bounds by default; narrow unrelated code or expand for specific missing control flow or dependencies.
 /// - `[already read]` matches source still in context from `read_file` or `low_cost_code_search`. Reuse it directly. `[unread: L131-159,L181-200]` lists only the missing lines; use `read_file` with `ranges: [[131,159],[181,200]]` if needed.
 /// - `N- text` marks surrounding lines, not matches. Use `read_file` for complete functions or control flow.
-/// - Content output is limited to 64 KiB including notices; other modes allow 1,000,000 bytes before notices. Long content lines show at most 500 characters around the match (`rankBy` prefers a whole identifier), with omitted text marked; use read_file for complete lines.
+/// - `content` is limited to 64 KiB including notices; `files_with_matches` allows 1,000,000 bytes before notices. Long content lines show at most 500 characters around the match (`rankBy` prefers a whole identifier), with omitted text marked; use read_file for complete lines.
 /// - DO NOT use HTML entities solely to escape characters in the tool parameters.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -49,8 +50,8 @@ pub struct GrepToolInput {
     /// A regex (Rust `regex` syntax; lookaround and backreferences also work), or literal text when `literal` is true.
     /// Do NOT put a path here; it is only matched against file contents.
     pub pattern: String,
-    /// Use for non-exhaustive `content` searches, even for exact symbols, alternatives or one file. Omit in other modes.
-    /// Describe the trigger, object and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol. Specify definitions, tests or examples when wanted. Other languages are rejected.
+    /// Describe the trigger, object, and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol in `pattern`.
+    /// Required by default in `content` mode unless every match is needed. Translate to English regardless of the conversation or pattern language; other languages are rejected.
     #[serde(default)]
     pub rank_by: Option<String>,
     /// A file or directory to search, starting with one of the project's root directory names (for example "backend/src"),
@@ -72,15 +73,14 @@ pub struct GrepToolInput {
     pub ignore_case: bool,
     /// `content` (default): file path followed by `N: text` for matching lines.
     /// `files_with_matches`: `path:line` once per file, with the first matching line number (1-based) and no code.
-    /// `count`: `path:count` once per file, counting matching lines in the entire file, not individual occurrences.
     #[serde(default)]
     pub output_mode: GrepOutputMode,
-    /// Matching lines to skip in content mode, files in other modes, or code chunks when `rankBy` ranks the results. Defaults to 0.
+    /// Matching lines to skip in `content`, files in `files_with_matches`, or code chunks when `rankBy` ranks the results. Defaults to 0.
     /// To continue, pass the returned `nextOffset`, which accounts for byte truncation, and keep the other parameters unchanged.
     /// Unranked results are in root/path/line order. The order is stable while files and indexes are unchanged; restart at 0 after changes.
     #[serde(default)]
     pub offset: usize,
-    /// Maximum matching lines in content mode, files in other modes, or code chunks when `rankBy` ranks the results. Defaults to 100; must be greater than 0.
+    /// Maximum matching lines in `content`, files in `files_with_matches`, or code chunks when `rankBy` ranks the results. Defaults to 100; must be greater than 0.
     /// Ranked pages have at most 10 code chunks whatever the limit, so omit it when ranking. Byte limits may return fewer.
     #[serde(default)]
     pub limit: Option<u32>,
@@ -92,7 +92,6 @@ pub enum GrepOutputMode {
     #[default]
     Content,
     FilesWithMatches,
-    Count,
 }
 
 impl GrepToolInput {
@@ -474,7 +473,6 @@ impl AgentTool for GrepTool {
                 output_mode: match input.output_mode {
                     GrepOutputMode::Content => SearchOutputMode::Content,
                     GrepOutputMode::FilesWithMatches => SearchOutputMode::FilesWithMatches,
-                    GrepOutputMode::Count => SearchOutputMode::Count,
                 },
                 offset: input.offset,
                 limit: input.limit() as usize,
@@ -908,7 +906,7 @@ fn search_targets(
                 .iter()
                 .map(|file| file.matched_lines)
                 .sum::<usize>(),
-            SearchOutputMode::FilesWithMatches | SearchOutputMode::Count => output.files.len(),
+            SearchOutputMode::FilesWithMatches => output.files.len(),
         };
         results.push(TargetResults {
             root_name: target.root_name.clone(),
@@ -1129,11 +1127,9 @@ impl GrepHistory {
         if input.ignore_case {
             query.push_str(" ignoreCase");
         }
-        query.push_str(match input.output_mode {
-            GrepOutputMode::Content => "",
-            GrepOutputMode::FilesWithMatches => " files_with_matches",
-            GrepOutputMode::Count => " count",
-        });
+        if input.output_mode == GrepOutputMode::FilesWithMatches {
+            query.push_str(" files_with_matches");
+        }
         let mut reserved = Self::OMITTED.len();
         for entry in &mut self.entries {
             if entry.query == query {
@@ -1247,24 +1243,15 @@ impl GrepHistoryEntry {
             let mut remaining = GrepHistory::MAX_BYTES
                 - self.hits.iter().map(|hit| hit.location.len()).sum::<usize>();
             let mut last_file = None;
-            let separator = if input.output_mode == GrepOutputMode::Count {
-                '='
-            } else {
-                ':'
-            };
-            for (root, path, value, text) in results
+            for (root, path, line, text) in results
                 .history_hits(input.output_mode)
                 .take(status.shown_entries)
                 .skip(skip)
             {
                 let location = if last_file == Some((root, path)) {
-                    format!(",{value}")
+                    format!(",{line}")
                 } else {
-                    format!(
-                        " {}/{}{separator}{value}",
-                        root.escape_debug(),
-                        path.escape_debug()
-                    )
+                    format!(" {}/{}:{line}", root.escape_debug(), path.escape_debug())
                 };
                 if location.len() > remaining {
                     break;
@@ -1274,7 +1261,7 @@ impl GrepHistoryEntry {
                     .filter(|text| {
                         text.len() <= GrepHistory::MAX_BYTES && !text.contains(['\n', '\r'])
                     })
-                    .map(|text| (format!("{root}/{path}"), value, text.to_owned()));
+                    .map(|text| (format!("{root}/{path}"), line, text.to_owned()));
                 self.hits.push(HistoryHit { location, preview });
                 last_file = Some((root, path));
             }
@@ -1290,11 +1277,8 @@ impl SearchResults {
     ) -> impl Iterator<Item = (&str, &str, usize, Option<&str>)> {
         self.targets.iter().flat_map(move |target| {
             target.files.iter().flat_map(move |file| {
-                let summary = match mode {
-                    GrepOutputMode::Content => None,
-                    GrepOutputMode::FilesWithMatches => Some(file.first_match_line),
-                    GrepOutputMode::Count => Some(file.matched_lines),
-                };
+                let summary = (mode == GrepOutputMode::FilesWithMatches)
+                    .then_some(file.first_match_line);
                 let matches = file
                     .lines
                     .iter()
@@ -1336,24 +1320,18 @@ fn render_results(
         let mut status = RenderStatus::default();
         'targets: for target in &results.targets {
             for file in &target.files {
-                let display_path = format!("{}/{}", target.root_name, file.path);
-                let output_line = match input.output_mode {
-                    GrepOutputMode::FilesWithMatches => {
-                        format!("{display_path}:{}", file.first_match_line)
-                    }
-                    GrepOutputMode::Count => format!("{display_path}:{}", file.matched_lines),
-                    _ => display_path,
-                };
+                let output_line = format!(
+                    "{}/{}:{}",
+                    target.root_name, file.path, file.first_match_line
+                );
                 if !push_output_line(&mut output.text, &output_line, MAX_OUTPUT_BYTES) {
                     status.output_full = true;
                     break 'targets;
                 }
                 status.shown_entries += 1;
                 output.locations.push(
-                    acp::ToolCallLocation::new(target.abs_path.join(&file.path)).line(
-                        (input.output_mode == GrepOutputMode::FilesWithMatches)
-                            .then_some(file.first_match_line as u32),
-                    ),
+                    acp::ToolCallLocation::new(target.abs_path.join(&file.path))
+                        .line(Some(file.first_match_line as u32)),
                 );
             }
         }
@@ -1399,7 +1377,7 @@ fn render_results(
             if !status.output_full {
                 let unit = match input.output_mode {
                     GrepOutputMode::Content => "matching lines",
-                    GrepOutputMode::FilesWithMatches | GrepOutputMode::Count => "files",
+                    GrepOutputMode::FilesWithMatches => "files",
                 };
                 notices.push(format!("{} {unit} shown", status.shown_entries));
             }

@@ -17305,10 +17305,8 @@ impl ThreadView {
         if params.ignore_case {
             chips.push(chip("忽略大小写".into(), None));
         }
-        match params.output_mode {
-            agent::GrepOutputMode::Content => {}
-            agent::GrepOutputMode::FilesWithMatches => chips.push(chip("仅文件".into(), None)),
-            agent::GrepOutputMode::Count => chips.push(chip("计数".into(), None)),
+        if params.output_mode == agent::GrepOutputMode::FilesWithMatches {
+            chips.push(chip("仅文件".into(), None));
         }
         if let Some(limit) = params.limit {
             chips.push(chip(format!("上限 {limit}").into(), None));
@@ -17371,9 +17369,9 @@ impl ThreadView {
                     .child(self.render_raw_input_panel(input, window, cx))
             });
 
-        let open_at = |path: SharedString, line: Option<u32>| {
+        let open_at = |path: SharedString, line: u32| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
-                this.open_path_at_line(PathBuf::from(&*path), line, None, window, cx);
+                this.open_path_at_line(PathBuf::from(&*path), Some(line), None, window, cx);
             })
         };
 
@@ -17491,13 +17489,9 @@ impl ThreadView {
                         .unwrap_or(Icon::new(IconName::File))
                         .size(IconSize::Small)
                         .color(Color::Muted);
-                    let trailing: Option<SharedString> = match params.output_mode {
-                        agent::GrepOutputMode::Content | agent::GrepOutputMode::Count => {
-                            Some(file.count.to_string().into())
-                        }
-                        agent::GrepOutputMode::FilesWithMatches => {
-                            file.first_line.map(|line| format!("L{line}").into())
-                        }
+                    let trailing = match params.output_mode {
+                        agent::GrepOutputMode::Content => file.count.to_string(),
+                        agent::GrepOutputMode::FilesWithMatches => format!("L{}", file.first_line),
                     };
                     let (detail, tooltip) = if let Some(ranges) = &file.read_ranges {
                         (
@@ -17538,7 +17532,7 @@ impl ThreadView {
                                 .min_w_0()
                                 .child(detail.size(meta_size).color(Color::Muted)),
                         )
-                        .children(trailing.map(|trailing| {
+                        .child(
                             div()
                                 .flex_none()
                                 .px_1p5()
@@ -17549,8 +17543,8 @@ impl ThreadView {
                                         .size(meta_size)
                                         .color(Color::Muted)
                                         .buffer_font(cx),
-                                )
-                        }));
+                                ),
+                        );
                     let lines = file.lines.as_ref().map(|lines| {
                         let this = this.clone();
                         let path = file.path.clone();
