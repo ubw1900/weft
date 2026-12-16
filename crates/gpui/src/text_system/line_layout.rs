@@ -1,5 +1,5 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
-use collections::{FxHashMap, FxHashSet, FxHasher};
+use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{

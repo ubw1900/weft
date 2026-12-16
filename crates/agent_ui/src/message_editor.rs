@@ -17,7 +17,6 @@ use editor::{
     Addon, AnchorRangeExt, ContextMenuOptions, Editor, EditorElement, EditorEvent, EditorMode,
     EditorStyle, Inlay, MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
     actions::{Copy, Cut, Paste},
-    code_context_menus::CodeContextMenu,
     display_map::{CreaseId, CreaseMetadata, CreaseSnapshot},
     scroll::Autoscroll,
 };
@@ -842,15 +841,6 @@ impl MessageEditor {
             parts.push(PromptPreviewPart::Text(text));
         }
         parts
-    }
-
-    pub fn is_completions_menu_visible(&self, cx: &App) -> bool {
-        self.editor
-            .read(cx)
-            .context_menu()
-            .borrow()
-            .as_ref()
-            .is_some_and(|menu| matches!(menu, CodeContextMenu::Completions(_)) && menu.visible())
     }
 
     #[cfg(test)]

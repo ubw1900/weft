@@ -58,7 +58,7 @@ checksum = "03e156ed3802e35eefe894ef2671bc6c889303d8a7e110b5e1b48f504b91362f"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
- "async-channel 2.5.0",
+ "async-channel",
  "async-executor",
  "async-task",
  "atspi",
@@ -90,7 +90,7 @@ dependencies = [
  "agent-client-protocol",
  "agent_settings",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "base64 0.22.1",
  "buffer_diff",
  "chrono",
@@ -250,7 +250,7 @@ dependencies = [
  "agent_settings",
  "agent_skills",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "async-compression",
  "async-io",
  "async-lock",
@@ -381,7 +381,7 @@ dependencies = [
  "action_log",
  "agent-client-protocol",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "base64 0.22.1",
  "chrono",
  "client",
@@ -471,7 +471,7 @@ dependencies = [
  "agent_settings",
  "agent_skills",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "base64 0.22.1",
  "buffer_diff",
  "chrono",
@@ -902,21 +902,10 @@ version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
 dependencies = [
- "event-listener 5.4.2",
+ "event-listener",
  "event-listener-strategy",
  "futures-core",
  "pin-project-lite",
-]
-
-[[package]]
-name = "async-channel"
-version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81953c529336010edd6d8e358f886d9581267795c61b19475b71314bffa46d35"
-dependencies = [
- "concurrent-queue",
- "event-listener 2.5.3",
- "futures-core",
 ]
 
 [[package]]
@@ -970,21 +959,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-global-executor"
-version = "2.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05b1b633a2115cd122d73b955eadd9916c18c8f510ec9cd1686404c60ad1c29c"
-dependencies = [
- "async-channel 2.5.0",
- "async-executor",
- "async-io",
- "async-lock",
- "blocking",
- "futures-lite",
- "once_cell",
-]
-
-[[package]]
 name = "async-io"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1008,7 +982,7 @@ version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "290f7f2596bd5b78a9fec8088ccd89180d7f9f55b94b0576823bbbdc72ee8311"
 dependencies = [
- "event-listener 5.4.2",
+ "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
 ]
@@ -1038,14 +1012,14 @@ name = "async-process"
 version = "2.5.0"
 source = "git+https://github.com/zed-industries/async-process.git?rev=0b6d6713570af61806e1e5cb40e0f757cb93fd9d#0b6d6713570af61806e1e5cb40e0f757cb93fd9d"
 dependencies = [
- "async-channel 2.5.0",
+ "async-channel",
  "async-io",
  "async-lock",
  "async-signal",
  "async-task",
  "blocking",
  "cfg-if",
- "event-listener 5.4.2",
+ "event-listener",
  "futures-lite",
  "rustix",
 ]
@@ -1080,43 +1054,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-std"
-version = "1.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c8e079a4ab67ae52b7403632e4618815d6db36d2a010cfe41b02c1b1578f93b"
-dependencies = [
- "async-channel 1.9.0",
- "async-global-executor",
- "async-io",
- "async-lock",
- "async-process",
- "crossbeam-utils",
- "futures-channel",
- "futures-core",
- "futures-io",
- "futures-lite",
- "gloo-timers",
- "kv-log-macro",
- "log",
- "memchr",
- "once_cell",
- "pin-project-lite",
- "pin-utils",
- "slab",
- "wasm-bindgen-futures",
-]
-
-[[package]]
 name = "async-tar"
-version = "0.6.1"
-source = "git+https://github.com/zed-industries/async-tar?rev=bd3ad6f89df9a9da7a8535958756d6bf465936a0#bd3ad6f89df9a9da7a8535958756d6bf465936a0"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "943595197b025ff19fadcca5d6db0ba3d0be059a8de984baa1d52125090e4fe9"
 dependencies = [
- "async-std",
- "filetime",
+ "async-fs",
+ "blocking",
  "futures-core",
+ "futures-lite",
  "libc",
- "redox_syscall 0.7.5",
+ "redox_syscall 0.9.5",
  "xattr",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1436,9 +1386,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -1489,7 +1439,7 @@ version = "1.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e83f8d02be6967315521be875afa792a316e28d57b5a2d401897e2a7921b7f21"
 dependencies = [
- "async-channel 2.5.0",
+ "async-channel",
  "async-task",
  "futures-io",
  "futures-lite",
@@ -2361,7 +2311,7 @@ name = "context_server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "async-trait",
  "base64 0.22.1",
  "collections",
@@ -3876,12 +3826,6 @@ dependencies = [
 
 [[package]]
 name = "event-listener"
-version = "2.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0206175f82b8d6bf6652ff7d71a1e27fd2e4efde587fd368662814d6ec1d9ce0"
-
-[[package]]
-name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
@@ -3896,7 +3840,7 @@ version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
- "event-listener 5.4.2",
+ "event-listener",
  "pin-project-lite",
 ]
 
@@ -4248,16 +4192,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4456,8 +4390,7 @@ name = "fs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-channel 2.5.0",
- "async-std",
+ "async-channel",
  "async-tar",
  "async-trait",
  "collections",
@@ -4775,7 +4708,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "askpass",
- "async-channel 2.5.0",
+ "async-channel",
  "async-trait",
  "collections",
  "derive_more",
@@ -4836,7 +4769,7 @@ dependencies = [
  "agent_settings",
  "anyhow",
  "askpass",
- "async-channel 2.5.0",
+ "async-channel",
  "buffer_diff",
  "client",
  "collections",
@@ -4986,18 +4919,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gloo-timers"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5084,14 +5005,13 @@ version = "0.2.2"
 dependencies = [
  "accesskit",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "async-task",
  "async-tungstenite",
  "backtrace",
  "bench_metrics",
  "bitflags 2.13.1",
  "chrono",
- "collections",
  "criterion",
  "derive_more",
  "dioxus-cli-config",
@@ -5133,7 +5053,6 @@ dependencies = [
  "raw-window-handle",
  "refineable",
  "regex",
- "reqwest_client",
  "resvg",
  "scheduler",
  "schemars 1.0.4",
@@ -5155,7 +5074,6 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "usvg",
- "util_macros",
  "uuid",
  "waker-fn",
  "wasm-bindgen",
@@ -5174,7 +5092,6 @@ dependencies = [
  "async-task",
  "block2 0.6.2",
  "cbindgen",
- "collections",
  "core-foundation",
  "core-foundation-sys",
  "core-graphics",
@@ -5216,7 +5133,6 @@ dependencies = [
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
- "collections",
  "filedescriptor",
  "futures",
  "gpui",
@@ -5255,7 +5171,6 @@ dependencies = [
  "accesskit_macos",
  "anyhow",
  "block2 0.6.2",
- "collections",
  "core-foundation",
  "core-foundation-sys",
  "core-graphics",
@@ -5338,6 +5253,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "rustc-hash 2.1.3",
  "which",
 ]
 
@@ -5347,7 +5263,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "collections",
  "cosmic-text",
  "criterion",
  "etagere",
@@ -5363,6 +5278,7 @@ dependencies = [
  "raw-window-handle",
  "smallvec",
  "swash",
+ "ttf-parser",
  "unicode-bidi",
  "unicode-segmentation",
  "web-sys",
@@ -5377,7 +5293,6 @@ dependencies = [
  "accesskit",
  "accesskit_windows",
  "anyhow",
- "collections",
  "dunce",
  "etagere",
  "futures",
@@ -6738,15 +6653,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kv-log-macro"
-version = "1.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0de8b303297635ad57c9f5059fd9cee7a47f8e8daa09df0fcd07dd39fb22977f"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "lalrpop-util"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6879,7 +6785,7 @@ name = "language_model"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "base64 0.22.1",
  "collections",
  "credentials_provider",
@@ -6938,7 +6844,7 @@ version = "0.1.0"
 dependencies = [
  "anthropic",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "client",
  "clock",
  "collections",
@@ -7424,7 +7330,7 @@ name = "lsp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "async-pipe",
  "collections",
  "ctor",
@@ -8270,7 +8176,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
- "async-std",
  "async-tar",
  "async-trait",
  "chrono",
@@ -9663,12 +9568,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
 
 [[package]]
-name = "pin-utils"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
-
-[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10046,7 +9945,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "askpass",
- "async-channel 2.5.0",
+ "async-channel",
  "async-lock",
  "async-trait",
  "buffer_diff",
@@ -10839,9 +10738,9 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
-version = "0.7.5"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4666a1a60d8412eab19d94f6d13dcc9cea0a5ef4fdf6a5db306537413c661b1b"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.1",
 ]
@@ -11023,7 +10922,7 @@ dependencies = [
  "agent_skills",
  "anyhow",
  "askpass",
- "async-channel 2.5.0",
+ "async-channel",
  "clap",
  "client",
  "clock",
@@ -12125,7 +12024,7 @@ dependencies = [
  "agent_settings",
  "agent_ui",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "chrono",
  "db",
  "editor",
@@ -12302,7 +12201,7 @@ version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a33bd3e260892199c3ccfc487c88b2da2265080acb316cd920da72fdfd7c599f"
 dependencies = [
- "async-channel 2.5.0",
+ "async-channel",
  "async-executor",
  "async-fs",
  "async-io",
@@ -12404,6 +12303,7 @@ dependencies = [
  "path",
  "pollster 0.4.0",
  "sqlformat",
+ "thiserror 2.0.21",
  "thread_local",
  "uuid",
 ]
@@ -12613,15 +12513,12 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "sum_tree"
 version = "0.1.0"
 dependencies = [
- "ctor",
+ "env_logger",
  "heapless",
  "log",
  "proptest",
  "rand 0.9.4",
  "rayon",
- "tracing",
- "zlog",
- "ztracing",
 ]
 
 [[package]]
@@ -13054,7 +12951,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "collections",
  "futures",
  "futures-lite",
@@ -14444,7 +14341,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "shlex",
  "smol",
  "tempfile",
@@ -16624,7 +16520,7 @@ name = "worktree"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-channel 2.5.0",
+ "async-channel",
  "async-lock",
  "clock",
  "collections",
@@ -16888,7 +16784,7 @@ dependencies = [
  "async-trait",
  "blocking",
  "enumflags2",
- "event-listener 5.4.2",
+ "event-listener",
  "futures-core",
  "futures-lite",
  "hex",
@@ -17452,7 +17348,7 @@ dependencies = [
 name = "ztracing"
 version = "0.1.0"
 dependencies = [
- "async-channel 2.5.0",
+ "async-channel",
  "js-sys",
  "tracing",
  "tracing-subscriber",

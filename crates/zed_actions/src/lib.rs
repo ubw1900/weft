@@ -524,8 +524,6 @@ pub mod agent {
             OpenSettings,
             /// Opens the list of recorded language model calls.
             OpenModelMonitor,
-            /// Opens the agent onboarding modal.
-            OpenOnboardingModal,
             /// Resets the agent onboarding state.
             ResetOnboarding,
             /// Starts a chat conversation with the agent.

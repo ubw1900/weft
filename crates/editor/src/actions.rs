@@ -697,8 +697,6 @@ actions!(
         OpenExcerpts,
         /// Opens excerpts in a split pane.
         OpenExcerptsSplit,
-        /// Opens the proposed changes editor.
-        OpenProposedChangesEditor,
         /// Opens documentation for the symbol at cursor.
         OpenDocs,
         /// Opens the file whose name is selected in the editor.

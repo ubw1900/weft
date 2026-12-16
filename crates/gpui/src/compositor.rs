@@ -15,7 +15,7 @@ use crate::{
         push_coalesced_rect, rotation_hull,
     },
 };
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use scheduler::Instant;
 use smallvec::SmallVec;

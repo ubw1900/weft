@@ -546,7 +546,7 @@ impl PaintChunk {
     /// angle, as its rotation animates.
     fn local_orders(&self) -> &[DrawOrder] {
         self.local_orders.get_or_init(|| {
-            let mut tree = BoundsTree::<ScaledPixels>::default();
+            let mut tree = BoundsTree::default();
             let mut layers = Vec::new();
             let mut rotation_centers = Vec::new();
             self.operations
@@ -566,11 +566,11 @@ impl PaintChunk {
                             layers
                                 .last()
                                 .copied()
-                                .unwrap_or_else(|| tree.insert(bounds))
+                                .unwrap_or_else(|| tree.insert_strict(bounds))
                         }
                     }
                     PaintOperation::StartLayer(bounds) => {
-                        let order = tree.insert(*bounds);
+                        let order = tree.insert_strict(*bounds);
                         layers.push(order);
                         order
                     }
@@ -963,7 +963,7 @@ pub struct Scene {
     /// Shared with the compositor's commit of the frame, so committing copies nothing.
     paint_operations: Arc<PaintOperations>,
     replaying: bool,
-    primitive_bounds: BoundsTree<ScaledPixels>,
+    primitive_bounds: BoundsTree,
     layer_stack: Vec<DrawOrder>,
     clip_stack: Vec<Bounds<ScaledPixels>>,
     pub shadows: Vec<Shadow>,
@@ -1178,7 +1178,7 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
-        let order = self.primitive_bounds.insert(bounds);
+        let order = self.primitive_bounds.insert_strict(bounds);
         self.layer_stack.push(order);
         self.record(PaintOperation::StartLayer(bounds));
     }
@@ -1231,7 +1231,7 @@ impl Scene {
             self.layer_stack
                 .last()
                 .copied()
-                .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds))
+                .unwrap_or_else(|| self.primitive_bounds.insert_strict(clipped_bounds))
         };
         if is_native_view {
             self.native_view_order_floor = order + 1;
@@ -1968,7 +1968,7 @@ fn rotation_at(center: Point<ScaledPixels>, turns: f32) -> TransformationMatrix 
 /// they sit above everything drawn before it where it shows and below everything drawn after.
 struct OrderScope {
     offset: u32,
-    tree: BoundsTree<ScaledPixels>,
+    tree: BoundsTree,
     base: DrawOrder,
     /// The highest draw order in this scope and the scopes in it.
     max: DrawOrder,
@@ -1990,7 +1990,7 @@ impl OrderScope {
     }
 
     fn insert(&mut self, bounds: Bounds<ScaledPixels>) -> DrawOrder {
-        let order = self.base - 1 + self.tree.insert(bounds);
+        let order = self.base - 1 + self.tree.insert_strict(bounds);
         self.max = self.max.max(order);
         self.add_content(bounds);
         order

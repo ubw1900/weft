@@ -2,7 +2,9 @@
 
 合并上游时判断“要不要”的固定依据。每次合并后更新本文件（新拒绝的 crate/功能、因依赖而合入的 crate、新的合并基点）。
 
-最近一次核对的上游基点：`a36d4850f3c087bfef8a3552e2e15d72d97efdf4`（2026-11-30）；本地合并提交 `f07ac8b6f5`。已拉取的 `origin/main` 无剩余待合并提交。
+最近一次核对的正式版：`v1.32.0`（`53049128656d3c46bf910399794d78b2ae83c10e`，2026-12-16 核对），合并前本地提交 `7f88e2dac9`，共同基点 `a36d4850f3c087bfef8a3552e2e15d72d97efdf4`，上游 73 个提交。仅跟踪到正式版标签，不以 `origin/main` 为本次目标。
+
+此前核对的上游基点：`a36d4850f3c087bfef8a3552e2e15d72d97efdf4`（2026-11-30）；本地合并提交 `f07ac8b6f5`。
 本轮完成第六段提交 `7fec8f314a`（`b0e921dadc`），以及其后的 57 个上游提交：第七段 `b407683e66`（`77228009dd`，10 个）、第八段 `44d4358cb7`（`cd848a6671`，20 个）、第九段 `f07ac8b6f5`（`a36d4850f3`，27 个）。
 前五段提交为 `3916e078b1`（`4e2c957a6d`）、`ce75e73f5f`（`f126950f9d`）、`e9ca1c15d0`（`10113795df`）、`f64b4a2d05`（`990491f0ea`）和 `d1ff100257`（`2b248e6072`）。
 
@@ -31,7 +33,8 @@ $before | Where-Object { $_ -notin $head }
 - 调试器：`dap`、`dap_adapters`、`debug_adapter_extension`、`debugger_tools`、`debugger_ui`（本地提交 `b4091e7427`、`dece825115`，此前漏记，本次补记）
 - 手动编辑与运行：`vim`、`vim_mode_setting`（含 Helix 模式）、`repl`（含 Notebook）、`journal`、`outline_panel`
 - 首次使用引导：`onboarding`、`language_onboarding`
-- 已无使用方的提供商协议库：`deepseek`、`lmstudio`、`mistral`、`open_router`、`opencode`、`x_ai`、`x_ai_subscribed`、`google_ai`、`proxy_handshake`
+- 已无使用方的提供商协议库：`lmstudio`、`mistral`、`open_router`、`x_ai`、`x_ai_subscribed`、`proxy_handshake`。`deepseek`、`opencode`、`google_ai` 已由本地恢复。
+- 音频：`audio`（本地提交 `336fd88055`）。
 
 ## AI 部分（已核对代码）
 
@@ -41,7 +44,7 @@ $before | Where-Object { $_ -notin $head }
 
 - **Agent 沙箱与 HTTP 代理**：本地提交 `114a6eb53c` 已删除 `agent/src/sandboxing.rs`、沙箱提示词、沙箱状态与提权界面、`settings_ui/src/pages/sandbox_settings.rs`、`sandbox` / `http_proxy` crate 及相关测试脚本；`agent.sandbox_permissions` 和相应设置类型/动作也已删除。终端和文件工具保留精简版现有执行路径，不恢复操作系统级隔离、网络代理或 WSL 沙箱安装。工具权限与项目受限模式仍保留，不能随沙箱一起移除。
 
-- **内置模型提供商**：`language_models/src/provider/` 下的 `anthropic`、`bedrock`、`cloud`（Zed 账号）、`copilot_chat`、`deepseek`、`google`、`lmstudio`、`mistral`、`open_ai`、`open_router`、`opencode`、`vercel_ai_gateway`、`x_ai`、`x_ai_subscribed` 实现已删除；`provider.rs` 不再声明它们，`language_models.rs` 不再注册它们。这不等于禁止通过兼容 API 或扩展访问同名服务，也不等于相应协议库全部被删除。
+- **内置模型提供商**：`language_models/src/provider/` 下的 `anthropic`、`bedrock`、`cloud`（Zed 账号）、`copilot_chat`、`google`、`lmstudio`、`mistral`、`open_router`、`vercel_ai_gateway`、`x_ai`、`x_ai_subscribed` 实现已删除；`provider.rs` 不再声明它们，`language_models.rs` 不再注册它们。这不等于禁止通过兼容 API 或扩展访问同名服务，也不等于相应协议库全部被删除。
 - **旧网页搜索实现**：旧 `web_search` / `web_search_providers` crate 仍已删除，不恢复其上游修改。当前本地已重新实现并注册 `agent/src/tools/web_search_tool.rs`，见下节；不能再按旧清单删除现有工具。
 - **旧编辑预测后端**：Zed、Codestral、Ollama、Mercury 及训练/评测相关后端仍已移除，不恢复其选项、模块或旧配置界面。OpenAI-compatible 补全已由本地提交 `2a1d2cf028` 重新实现；当前 `EditPredictionProvider` 为 `None` / `Copilot` / `OpenAiCompatibleApi`，不能再把 `edit_prediction/src/open_ai_compatible.rs` 当作已删文件。聊天用 Ollama / OpenAI 兼容提供商也保留。
 - **编辑预测训练数据与评测界面**：`data_collection`、`license_detection`、`metrics`、`example_spec`、`onboarding_modal`、`edit_prediction_context_view`、`rate_prediction_modal` 已删除；`edit_prediction_ui.rs` 不再初始化相应界面，原 `license_examples/`、`license_patterns/` 和相关基准文件也已删除。
@@ -60,7 +63,7 @@ $before | Where-Object { $_ -notin $head }
 - **网页搜索与网页读取**：保留本地 `WebSearchTool` 的多源搜索和 Tavily 配置、`FetchTool` 的内容提取/分页及 Tavily Extract；工具声明、清单和 `Thread::add_default_tools` 注册必须一起保留，不恢复旧搜索 crate。
 - **项目外文件操作**：保留本地绝对路径、`~` 路径和 Git Bash Windows 路径处理，以及项目外读取、编辑、写入、删除和临时工作树生命周期。删除操作仍保护磁盘根目录、主目录及主目录/项目上级。全局技能接入远程接口不能覆盖这些本地能力；`copy_path_tool` / `create_directory_tool` / `move_path_tool` 仍已删除。
 - **本地后续交互**：保留活动栏与项目搜索面板、多选提问、对话派生的计划状态、grep 结果排序及现有聊天布局、缓存和滚动行为。
-- **模型注册与共享配置**：固定注册 `Ollama`、`llama.cpp`、`OpenAI Subscribed`；从配置动态注册 `OpenAI-compatible`、`Anthropic-compatible`。实际是五类提供商，不是六类；`provider/api_compatible.rs` 是共享凭据/配置实现，不是独立提供商。该共享实现增加了配置中 API key 的读取与转存处理，`language_model/src/api_key.rs` 的写入/删除失败改为向上传递。
+- **模型注册与共享配置**：固定注册 `Ollama`、`llama.cpp`、`OpenAI Subscribed`；从配置动态注册 `OpenAI-compatible`、`Gemini-compatible`、`Anthropic-compatible`。本地还恢复了 `OpenAI`、`DeepSeek`、`OpenCode`，同名兼容提供商优先。`OpenCode` 使用 `google_ai` 协议库，不等于恢复原 Google 内置提供商。`provider/api_compatible.rs` 是共享凭据/配置实现，不是独立提供商。该共享实现增加了配置中 API key 的读取与转存处理，`language_model/src/api_key.rs` 的写入/删除失败改为向上传递。
 - **活动线程模型刷新**：提供商状态变化或移除时，NativeAgent 必须通知活动线程刷新模型；暂时未注册的已保存模型保持 unresolved，提供商恢复后自动解析，不得用默认模型覆盖用户选择。核对链路：`language_models/src/language_models.rs` 的兼容提供商注册/注销 → `language_model/src/registry.rs` 的提供商事件 → `agent/src/agent.rs` 的 `handle_models_updated_event` → `agent/src/thread.rs` 的 `refresh_model` / `ensure_model`。模型消失时保留原始 `SelectedModel`，清除失效的摘要模型和能力状态；只有 `ThreadModel::Unset` 才取默认模型，`Unresolved` 继续尝试原选择。
 - **独立 AI 设置窗口**：AI 设置已拆为独立 SettingsWindowKind::Ai 窗口；ai_settings_data 提供独立导航，普通 settings_data 不再承载 AI 页面。合并 settings_ui/page_data.rs、settings_ui.rs 时必须保留窗口路由和两套页面初始化。入口包含按页面打开、`OpenSettingsAt` 的配置路径路由和窗口间跳转；独立窗口包含模型、外部 Agent、技能、MCP、工具权限等页面，不能被上游旧的单一 AI 页面覆盖；沙箱页已在 `114a6eb53c` 删除，不恢复。
 - **模型设置页与测速**：主要实现在 `settings_ui/src/pages/llm_providers_page.rs`，不是 `agent_ui/src/agent_configuration.rs`。保留兼容提供商的添加/编辑表单、模型列表拉取、API key/自定义请求头编辑、模型能力配置，以及 `ModelSpeedTest` / `run_model_speed_test` 的首 token 延迟、总耗时和生成速度展示；状态在 `settings_ui.rs` 的 `SettingsWindow` 中。
@@ -70,7 +73,7 @@ $before | Where-Object { $_ -notin $head }
 - **上下文用量分类面板（新增）**：`agent/src/context_breakdown.rs` → `Thread::context_breakdown` → ThreadView 的 `compute_context_usage` → `conversation_view/context_usage_panel.rs`。保留系统提示词、工具、规则、技能、MCP、对话的用量分类和缓存统计；分类量是字符估算，已用 token 总数来自模型用量，不应描述为每项精确计量。原来的独立输入/输出 token 展示能力 `supports_split_token_display` 已移除。
 - **压缩提示词（改写）**：实际文件为 `agent_settings/src/prompts/compaction_prompt.txt`，经 `AgentSettings` 所在模块的 `COMPACTION_PROMPT` 常量提供；不是 `agent` crate 内的提示词文件。
 - **API key 引导（新增）**：`ui/api_keys_onboarding.rs` 在 `ui.rs` 导出，由 Agent Panel 的 `render_api_keys_onboarding` 渲染；是否显示取决于本机原生会话历史和已认证提供商，不恢复原 Zed 试用引导。
-- **Agent 提醒改为任务栏角标**：删掉的是 `ui/agent_notification.rs` 的弹出窗口，不是整个提醒功能。`conversation_view.rs` 和 `agent_panel.rs` 对会话/终端调用 `AgentBadge::add/remove`，`agent_badge.rs` 汇总未读数量并调用 `window.set_badge_count`；声音仍由 `play_sound_when_agent_done` 控制。`notify_when_agent_waiting` 设置保留并改为 `taskbar_badge` / `never`，旧屏幕取值作为别名兼容。
+- **Agent 提醒改为任务栏角标**：删掉的是 `ui/agent_notification.rs` 的弹出窗口，不是整个提醒功能。`conversation_view.rs` 和 `agent_panel.rs` 对会话/终端调用 `AgentBadge::add/remove`，`agent_badge.rs` 汇总未读数量并调用 `window.set_badge_count`；本地已删除音频模块及 `play_sound_when_agent_done`，也已在 `b163ec8df0` 删除 `notify_when_agent_waiting` 设置；不恢复声音、设置项或系统弹窗。
 
 合并审查还要覆盖关联的 `settings_ui/src/settings_ui.rs`、`settings_ui/src/page_data.rs` 及 AI 设置子页、`settings_content/src/agent.rs`、`settings_content/src/language.rs`、`settings_content/src/language_model.rs`、`agent_settings`、`copilot*`、`acp_thread`、`agent_servers`、`agent/src/db.rs`、`agent_ui/src/thread_metadata_store.rs`、`zed_actions/src/lib.rs`、`project_panel/src/project_panel.rs` 和应用初始化，不能只检查 `agent_ui` 或模型提供商文件。
 
@@ -93,7 +96,7 @@ $before | Where-Object { $_ -notin $head }
 本分支对外品牌已从 Zed 改为 Weft。只改用户可见及落到用户磁盘、系统注册表的标识；crate 名与目录（`crates/zed`、`zed_actions` 等）、Rust 类型/函数名、`ZED_*` 环境变量、`zed::` 动作命名空间、扩展 API（`zed_extension_api`、WIT `zed:extension`、`zed:api-version`）、`extension_cli`（`zed-extension`）、zed.dev 服务与文档地址、`docs/` 保持不变。不兼容旧 `.zed/` 目录和 Zed 配置目录。合并上游时，下列位置保持 Weft；上游新增的 `.zed`、`zed://`、指本应用的 “Zed” 用户文案要随合并改掉。
 
 - **目录**：`paths::APP_NAME = "Weft"`（决定配置/数据/日志目录与 `Weft.log`）；项目目录 `.weft/`（`local_settings_folder_name` 及所有写死的 `.weft/` 路径和测试数据，仓库根目录 `.weft/`）；远程目录 `.weft_server`、`.weft_wsl_server`；单实例套接字 `weft-{channel}.sock`（`cli` 与 `open_listener` 两端）。
-- **身份**：`release_channel` 的 `display_name` 为 `Weft*`，`app_id` 为 `io.github.jy.Weft*`，Windows `app_identifier` 为 `Weft-Editor-*`；二进制 `[[bin]] name = "weft"`（`main.rs` 有编译期断言要求与 `APP_NAME` 一致，包名仍为 `zed`）；CLI 的 clap 名为 `weft`，自定义主程序路径参数为 `--weft`。
+- **身份**：`release_channel` 的 `display_name` 为 `Weft*`，`app_id` 在 Windows 上与安装快捷方式一致（`jy.Weft`、`.Preview`、`.Nightly`、`.Dev`），其他平台为 `io.github.jy.Weft*`，Windows `app_identifier` 为 `Weft-Editor-*`；二进制 `[[bin]] name = "weft"`（`main.rs` 有编译期断言要求与 `APP_NAME` 一致，包名仍为 `zed`）；CLI 的 clap 名为 `weft`，自定义主程序路径参数为 `--weft`。
 - **URL 协议**：`client::ZED_URL_SCHEME = "weft"`，所有 `weft://` 字面量、`mention.rs` 的 `"weft"` 分派、`agent_skills` 的 `SKILL_SHARE_LINK_SCHEME`。内部 IPC 用的 `zed-cli://`、`zed-dock-action://` 未改。
 - **凭据与单实例**：Windows 凭据目标名 `weft:url=`（`gpui_windows/src/util.rs`）；macOS 单实例基础端口 47737（与 Zed 的 43737 错开）。
 - **打包**：Windows 安装器 AppId、右键菜单 CLSID 均为新 GUID；Appx 身份 `jy.Weft*`、Publisher `CN=jy`（哈希 `vcrfzx873ze78`）；注册表 `WeftContextMenu`、`Software\Classes\weft`；可执行文件 `Weft.exe`、`bin\weft.exe`；Linux `weft-editor`、`bin/weft`、`weft-linux-*.tar.gz`；macOS `Contents/MacOS/weft`；Flatpak/Snap/desktop 文件中的 ID 与命令名。
@@ -124,14 +127,13 @@ $before | Where-Object { $_ -notin $head }
 - 顶层：`calls`、`collaboration_panel`、`telemetry`（含 `anthropic_retention`）、`auto_update`、`show_call_status_icon`、`vim_mode`、`helix_mode`、`vim`、`repl`、`journal`、`outline_panel`
 - 编辑器：`jupyter`
 - 标题栏：`show_onboarding_banner`、`show_user_picture`、`show_user_menu`、`show_sign_in`
-- agent：`enable_feedback`、模型选择中的 `enable_thinking`、`sandbox_permissions`
+- agent：`enable_feedback`、模型选择中的 `enable_thinking`、`sandbox_permissions`、`notify_when_agent_waiting`、`play_sound_when_agent_done`
 - 语言模型：`bedrock`、`zed.dev` 的配置入口；其他已删内置提供商的设置类型仍有残留，见 AI 部分
 - 编辑预测：`codestral`、`ollama`、`zed`、`mercury`、`allow_data_collection`、`copilot.enable_next_edit_suggestions`；`open_ai_compatible_api` 已随本地兼容补全重新加入，不属于当前删除项
 
 保留但默认值/行为改变，合并时保持本分支行为：
 
 - `agent.default_model`：从 Zed 云端默认模型改为 `null`；用户选择默认模型的设置和读取逻辑仍保留。
-- `agent.notify_when_agent_waiting`：默认 `taskbar_badge`，支持 `never`，不恢复多屏弹出通知。
 - `edit_predictions.provider`：发行默认配置为 `none`，可选 `copilot` / `open_ai_compatible_api`；设置枚举自身的 Rust 默认值是 `Copilot`，两者不能混淆。
 
 ## 已删除的快捷键动作
@@ -152,6 +154,13 @@ $before | Where-Object { $_ -notin $head }
 
 - `language_model_selector`：`1043f4a86a` 将现有模型选择器和收藏逻辑从 `agent_ui` 拆出，供内联助手和 `git_ui` 的提交信息模型选择共用。保留本地模型列表布局、编辑入口和按下鼠标即打开选择器的行为，不恢复已删的配置档案管理弹窗。
 - `github_releases`：上次合并的上游提交 `02d47bf64f`（`http_client: Unify asset downloading logic`）从 `http_client` 拆出的共享下载逻辑，被保留的 `languages`、`extension_host`、`project` 依赖（当时的依赖方 `dap` 已随调试器删除）。该次合入并保留重命名文件中的本地修改，旧 `http_client::github` / `github_download` 入口按上游移除；该 crate 不意味着恢复自动更新功能。
+
+## 正式版 v1.32.0 的关联适配（`a36d4850f3..5304912865`）
+
+- 本轮没有新增工作区 crate。保持删除 53 个上游修改的文件，不恢复 GPUI 自动发布工作流与 xtask 发布模块、Linux 沙箱测试、Web 平台专属依赖更新、协作、调试器、容器、音频、云订阅和 OpenRouter 专属改动。根 `AGENTS.md` 保留本地符号链接。
+- 保留任务栏角标与独立 AI 设置窗口，拒绝 `60de3892e8` 的会话系统通知及 `always` 默认值；只取应用标识初始化，配合 `cd0a04c80b` 对齐 Windows 快捷方式。数据库被较新版本迁移时使用临时状态并提示升级，不恢复自动更新或反馈动作。正式版将默认发布通道从 `dev` 改为 `stable`。
+- 保留项目外单文件补全、长命令权限按钮可见性、非 ASCII 命令前缀及 OpenCode 使用的 Google 响应缺省角色修复。保留本地模型刷新、项目面板添加文件、计划上下文和代码检索实现。`paths::GLOBAL_AGENTS_FILE_DISPLAY` 仍被全局规则页引用，不能随上游清理。
+- 合入单文件差异基准切换、多选与标签复用、Git 错误分类与信任后刷新、设置配置确认、主题对比、语言服务器与编辑器修复。GPUI 分页边界树保留本地严格绘制顺序、显式顺序插入和最大相交查询；图片纹理跟踪接入本地保留列表的绘制范围重定位，保留 Windows 合成线程。未运行测试、基准或跨平台构建。
 
 ## 第七至九段的关联适配（`b0e921dadc..a36d4850f3`）
 

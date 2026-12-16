@@ -102,6 +102,9 @@ impl CompositorTarget {
             WindowBackgroundAppearance::Transparent
         };
         let partial_viewport = renderer.can_present_dirty(appearance).then(|| renderer.size());
+        // Pin tiles before draw snapshots the commit, not just when the renderer looks them up.
+        let atlas = renderer.sprite_atlas();
+        let _frame = atlas.begin_compositor_frame();
         compositor.draw(now, partial_viewport, |scene, damage| {
             renderer
                 .draw_dirty(scene, appearance, damage)

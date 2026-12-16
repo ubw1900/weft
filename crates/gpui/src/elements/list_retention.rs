@@ -1,6 +1,6 @@
 use super::*;
 use crate::{HitboxId, PaintIndex, PrepaintStateIndex, TextStyle, WindowId, window::RowWindowReads};
-use collections::{FxHashMap, FxHashSet, TypeIdHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet, TypeIdHashSet};
 use parking_lot::Mutex;
 use std::{
     any::TypeId,

@@ -4,16 +4,13 @@ use gpui::{App, Global};
 use http_client::{HttpClientWithUrl, read_proxy_from_env};
 use serde::Deserialize;
 use settings::{RegisterSetting, Settings};
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use url::Url;
 
 pub use rpc::*;
 pub mod zed_urls;
 
 pub const ZED_URL_SCHEME: &str = "weft";
-pub static ZED_APP_PATH: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| std::env::var("ZED_APP_PATH").ok().map(PathBuf::from));
 
 #[derive(Deserialize, RegisterSetting)]
 pub struct ClientSettings {

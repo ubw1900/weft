@@ -13973,6 +13973,21 @@ impl ThreadView {
                 })
                 .command_slot(command_element);
 
+        let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
+            div()
+                .rounded_b_lg()
+                .text_size(theme_settings::ThemeSettings::get_global(cx).agent_ui_font_size(cx) - px(0.6))
+                .h_full()
+                .child(
+                    div()
+                        .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
+                            window.dispatch_action(NewThread.boxed_clone(), cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(terminal_view),
+                )
+        });
+
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
@@ -13984,26 +13999,20 @@ impl ThreadView {
             })
             .bg(cx.theme().colors().editor_background)
             .overflow_hidden()
-            .child(header)
-            .when(is_expanded && terminal_view.is_some(), |this| {
-                this.child(
-                    div()
-                        .rounded_b_lg()
-                        .text_size(
-                            theme_settings::ThemeSettings::get_global(cx).agent_ui_font_size(cx)
-                                - px(0.6),
-                        )
-                        .h_full()
-                        .children(terminal_view.map(|terminal_view| {
-                            div()
-                                .on_action(cx.listener(|_this, _: &NewTerminal, window, cx| {
-                                    window.dispatch_action(NewThread.boxed_clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(terminal_view)
-                                .into_any_element()
-                        })),
-                )
+            .map(|this| {
+                if layout == ToolCallLayout::Floating {
+                    this.child(
+                        div()
+                            .id(("floating-tool-call-body", terminal.entity_id()))
+                            .debug_selector(|| "floating-terminal-tool-call-body".to_string())
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .child(header)
+                            .children(terminal_content),
+                    )
+                } else {
+                    this.child(header).children(terminal_content)
+                }
             })
             .when(!is_expanded, |this| {
                 let lines = terminal_data

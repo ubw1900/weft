@@ -383,8 +383,6 @@ pub fn init(cx: &mut App) {
     _ = multi_buffer::EXCERPT_CONTEXT_LINES.set(multibuffer_context_lines);
 }
 
-pub struct SearchWithinRange;
-
 trait InvalidationRegion {
     fn ranges(&self) -> &[Range<Anchor>];
 }
@@ -487,7 +485,7 @@ impl EditorMode {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum SoftWrap {
     /// Prefer not to wrap at all.
     ///
@@ -1257,7 +1255,7 @@ pub struct NavigationOverlayLabel {
     pub scale_factor: f32,
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct GutterDimensions {
     pub left_padding: Pixels,
     pub right_padding: Pixels,
@@ -3981,21 +3979,15 @@ impl Editor {
 
     fn active_run_indicators(
         &self,
-        range: Range<DisplayRow>,
+        range: Range<Point>,
         snapshot: &EditorSnapshot,
         cx: &App,
     ) -> HashSet<DisplayRow> {
-        let offset_range_start =
-            snapshot.display_point_to_point(DisplayPoint::new(range.start, 0), Bias::Left);
-
-        let offset_range_end =
-            snapshot.display_point_to_point(DisplayPoint::new(range.end, 0), Bias::Right);
-
         self.runnables
             .all_runnables()
             .filter_map(|tasks| {
                 let multibuffer_point = tasks.offset.to_point(&snapshot.buffer_snapshot());
-                if multibuffer_point < offset_range_start || multibuffer_point > offset_range_end {
+                if multibuffer_point < range.start || multibuffer_point > range.end {
                     return None;
                 }
                 let multibuffer_row = MultiBufferRow(multibuffer_point.row);
@@ -4031,7 +4023,7 @@ impl Editor {
     fn active_bookmarks(
         &self,
         range: Range<DisplayRow>,
-        window: &mut Window,
+        snapshot: &EditorSnapshot,
         cx: &mut Context<Self>,
     ) -> HashSet<DisplayRow> {
         let mut bookmark_display_points = HashSet::default();
@@ -4040,7 +4032,9 @@ impl Editor {
             return bookmark_display_points;
         };
 
-        let snapshot = self.snapshot(window, cx);
+        if bookmark_store.read(cx).is_empty() {
+            return bookmark_display_points;
+        }
 
         let multi_buffer_snapshot = snapshot.buffer_snapshot();
         let Some(project) = self.project() else {
@@ -4113,18 +4107,14 @@ impl Editor {
         &self,
         anchor: Anchor,
         display_row: DisplayRow,
+        snapshot: &EditorSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ContextMenu> {
         let weak_editor = cx.weak_entity();
         let focus_handle = self.focus_handle(cx);
 
-        let row = self
-            .buffer
-            .read(cx)
-            .snapshot(cx)
-            .summary_for_anchor::<Point>(&anchor)
-            .row;
+        let row = snapshot.buffer.summary_for_anchor::<Point>(&anchor).row;
 
         let git_blame_msg = if self.show_git_blame_gutter {
             "关闭 Git 追溯"
@@ -4132,7 +4122,7 @@ impl Editor {
             "打开 Git 追溯"
         };
 
-        let bookmark = self.bookmark_at_row(row, window, cx);
+        let bookmark = self.bookmark_at_row(row, &snapshot, cx);
 
         let set_bookmark_msg = if bookmark.as_ref().is_some() {
             "移除书签"
@@ -4142,7 +4132,7 @@ impl Editor {
         let has_bookmark = bookmark.as_ref().is_some();
 
         let clear_runnable_task_status = self
-            .runnable_task_key_for_display_row(display_row, window, cx)
+            .runnable_task_key_for_display_row(display_row, &snapshot)
             .filter(|(buffer_id, buffer_row)| {
                 matches!(
                     self.runnable_task_status(*buffer_id, *buffer_row),
@@ -5555,7 +5545,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let display_snapshot = self.display_snapshot(cx);
+        let display_snapshot = self.snapshot(window, cx);
         let display_point = display_row.as_display_point();
         let source = display_snapshot.display_point_to_anchor(display_point, Bias::Left);
         let anchor = position.unwrap_or(source);
@@ -5571,7 +5561,8 @@ impl Editor {
             return;
         }
 
-        let context_menu = self.gutter_context_menu(anchor, display_row, window, cx);
+        let context_menu =
+            self.gutter_context_menu(anchor, display_row, &display_snapshot, window, cx);
 
         self.mouse_context_menu = MouseContextMenu::pinned_to_editor(
             self,
@@ -5636,13 +5627,14 @@ impl Editor {
     pub(crate) fn bookmark_at_row(
         &self,
         row: u32,
-        window: &mut Window,
+        snapshot: &EditorSnapshot,
         cx: &mut Context<Self>,
     ) -> Option<Anchor> {
-        let snapshot = self.snapshot(window, cx);
-        let bookmark_position = snapshot.buffer_snapshot().anchor_before(Point::new(row, 0));
-
-        self.bookmark_at_anchor(bookmark_position, &snapshot, cx)
+        self.bookmark_at_anchor(
+            snapshot.buffer_snapshot().anchor_before(Point::new(row, 0)),
+            &snapshot,
+            cx,
+        )
     }
 
     pub(crate) fn bookmark_at_anchor(
@@ -8015,17 +8007,6 @@ impl Editor {
         self.buffer.read(cx).read(cx).is_empty()
     }
 
-    pub fn text_option(&self, cx: &App) -> Option<String> {
-        let text = self.text(cx);
-        let text = text.trim();
-
-        if text.is_empty() {
-            return None;
-        }
-
-        Some(text.to_string())
-    }
-
     pub fn set_text(
         &mut self,
         text: impl Into<Arc<str>>,
@@ -10121,10 +10102,6 @@ impl Editor {
             em_advance,
             line_height,
         }
-    }
-
-    pub fn wait_for_diff_to_load(&self) -> Option<Shared<Task<()>>> {
-        self.load_diff_task.clone()
     }
 
     fn read_metadata_from_db(

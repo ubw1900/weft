@@ -13,12 +13,13 @@ use crate::{
     InspectorElementId, Overflow, Pixels, Point, ScaledPixels, ScrollDelta, ScrollEvent, Size,
     SpringConfig, SpringState, Style, StyleRefinement, Styled, Window, point, px, size,
 };
-use collections::VecDeque;
 use refineable::Refineable as _;
+use gpui_util::collections;
 use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ops::Range,
     rc::Rc,
     time::Duration,
