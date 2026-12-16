@@ -20,6 +20,7 @@ anyhow.workspace = true
 async-compression.workspace = true
 async-tar.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
 client.workspace = true
 cloud_api_types.workspace = true
 collections.workspace = true
@@ -46,6 +47,8 @@ serde_json_lenient.workspace = true
 settings.workspace = true
 task.workspace = true
 tempfile.workspace = true
+tgrep_core.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "time"] }
 toml = { workspace = true, features = ["display"] }
 tracing.workspace = true
 url.workspace = true

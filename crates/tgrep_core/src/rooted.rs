@@ -65,6 +65,10 @@ impl RootedDir {
         Ok(root)
     }
 
+    pub fn canonical_path(&self) -> &Path {
+        &self.path
+    }
+
     /// Fail if the registered pathname no longer names the pinned directory.
     /// This detects changes; safe file opens rely on handles, not this check.
     pub fn verify_root(&self) -> io::Result<()> {

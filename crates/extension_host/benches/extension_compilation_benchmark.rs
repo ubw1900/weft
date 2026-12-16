@@ -118,6 +118,7 @@ fn wasm_host(cx: &TestAppContext, extensions_dir: &TempTree) -> Arc<WasmHost> {
 fn manifest() -> ExtensionManifest {
     ExtensionManifest {
         id: "test-extension".into(),
+        editor: None,
         name: "Test Extension".into(),
         version: "0.1.0".into(),
         schema_version: SchemaVersion(1),

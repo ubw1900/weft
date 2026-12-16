@@ -49,6 +49,8 @@ use crate::extension_version_selector::{
 actions!(
     zed,
     [
+        /// Installs a precompiled editor extension without running a build.
+        InstallLocalExtension,
         /// Installs an extension from a local directory for development.
         InstallDevExtension,
     ]
@@ -165,82 +167,19 @@ pub fn init(cx: &mut App) {
                     }
                 },
             )
+            .register_action(move |workspace, _: &InstallLocalExtension, window, cx| {
+                prompt_for_install(workspace, true, window, cx);
+            })
             .register_action(move |workspace, _: &InstallDevExtension, window, cx| {
-                let store = ExtensionStore::global(cx);
-                let prompt = workspace.prompt_for_open_path(
-                    gpui::PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
-                    },
-                    DirectoryLister::Local(
-                        workspace.project().clone(),
-                        workspace.app_state().fs.clone(),
-                    ),
-                    OpenPathPromptMode::SelectPath,
-                    window,
-                    cx,
-                );
-
-                let workspace_handle = cx.entity().downgrade();
-                window
-                    .spawn(cx, async move |cx| {
-                        let extension_path = match prompt.await.map_err(anyhow::Error::from) {
-                            Ok(Some(mut result)) => result.paths.pop()?,
-                            Ok(None) => return None,
-                            Err(err) => {
-                                workspace_handle
-                                    .update(cx, |workspace, cx| {
-                                        workspace.show_error(
-                                            workspace::workspace_error::PortalError::new(
-                                                err.to_string(),
-                                            ),
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                                return None;
-                            }
-                        };
-
-                        let install_task = store.update(cx, |store, cx| {
-                            store.install_dev_extension(extension_path, cx)
-                        });
-
-                        match install_task.await {
-                            Ok(_) => {}
-                            Err(err) => {
-                                log::error!("Failed to install dev extension: {:?}", err);
-                                workspace_handle
-                                    .update(cx, |workspace, cx| {
-                                        // NOTE: using `anyhow::context` here ends up not printing
-                                        // the error
-                                        workspace.show_error(
-                                            format!("安装开发扩展失败: {}", err),
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            }
-                        }
-
-                        Some(())
-                    })
-                    .detach();
+                prompt_for_install(workspace, false, window, cx);
             })
             .register_action(move |workspace, action: &RebuildDevExtension, window, cx| {
                 if let Some(target_id) = action.extension_id.as_deref() {
                     let extension_id = ExtensionStore::global(cx)
                         .read(cx)
                         .dev_extensions()
-                        .find_map(|m| {
-                            if m.id.as_ref() == target_id {
-                                Some(m.id.clone())
-                            } else {
-                                None
-                            }
-                        });
+                        .find(|manifest| manifest.id.as_ref() == target_id)
+                        .map(|manifest| manifest.id.clone());
                     if let Some(extension_id) = extension_id {
                         ExtensionStore::global(cx).update(cx, |store, cx| {
                             store.rebuild_dev_extension(extension_id, cx);
@@ -255,26 +194,19 @@ pub fn init(cx: &mut App) {
                     }
                     return;
                 }
-
-                let dev_extensions = ExtensionStore::global(cx)
+                let extensions = ExtensionStore::global(cx)
                     .read(cx)
                     .dev_extensions()
                     .cloned()
                     .collect::<Vec<_>>();
-
-                match dev_extensions.len() {
-                    0 => {
-                        workspace.show_error(DevExtensionNotInstalledError::default(), cx);
-                    }
-                    1 => {
-                        let extension_id = dev_extensions[0].id.clone();
-                        ExtensionStore::global(cx).update(cx, |store, cx| {
-                            store.rebuild_dev_extension(extension_id, cx);
-                        });
-                    }
+                match extensions.as_slice() {
+                    [] => workspace.show_error(DevExtensionNotInstalledError::default(), cx),
+                    [extension] => ExtensionStore::global(cx).update(cx, |store, cx| {
+                        store.rebuild_dev_extension(extension.id.clone(), cx);
+                    }),
                     _ => {
                         workspace.toggle_modal(window, cx, |window, cx| {
-                            let delegate = DevExtensionRebuildPickerDelegate::new(dev_extensions);
+                            let delegate = DevExtensionRebuildPickerDelegate::new(extensions);
                             Picker::uniform_list(delegate, window, cx)
                         });
                     }
@@ -282,6 +214,93 @@ pub fn init(cx: &mut App) {
             });
     })
     .detach();
+}
+
+fn prompt_for_install(
+    workspace: &mut Workspace,
+    prebuilt: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let store = ExtensionStore::global(cx);
+    let prompt = workspace.prompt_for_open_path(
+        gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        },
+        DirectoryLister::Local(workspace.project().clone(), workspace.app_state().fs.clone()),
+        OpenPathPromptMode::SelectPath,
+        window,
+        cx,
+    );
+    let workspace = cx.entity().downgrade();
+    window.spawn(cx, async move |cx| {
+        let path = match prompt.await {
+            Ok(Some(mut result)) => result.paths.pop()?,
+            Ok(None) => return None,
+            Err(error) => {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_error(workspace::workspace_error::PortalError::new(error.to_string()), cx);
+                }).log_err();
+                return None;
+            }
+        };
+        let result = if prebuilt {
+            install_local_extension(&store, &path, cx).await
+        } else {
+            store.update(cx, |store, cx| store.install_dev_extension(path, cx)).await
+        };
+        if let Err(error) = result {
+            log::error!("安装扩展失败: {error:#}");
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_error(format!("安装扩展失败: {error:#}"), cx);
+            }).log_err();
+        }
+        Some(())
+    }).detach();
+}
+
+async fn install_local_extension(
+    store: &Entity<ExtensionStore>,
+    path: &std::path::Path,
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let fs = store.read_with(cx, |store, _| store.fs.clone());
+    let manifest = ExtensionManifest::load(fs.clone(), path).await?;
+    let editor = manifest.editor.as_ref().context("请选择预编译的编辑器扩展目录")?;
+    let wasm = fs.load_bytes(&path.join("extension.wasm")).await
+        .context("安装包中缺少可读的 extension.wasm，请先单独编译扩展")?;
+    let settings = cx.update(|_, cx| {
+        extension_host::ExtensionSettings::get_global(cx)
+            .editor_extensions.get(&manifest.id).cloned().unwrap_or_default()
+    })?;
+    let grant = extension_host::requested_editor_grant(editor, &wasm, &settings)?;
+    if settings.approved.as_ref() != Some(&grant) {
+        let mut detail = format!(
+            "来源：{}\n接收所有受信任本地项目的 {} 保存路径和正文。",
+            path.display(), grant.languages.join("、")
+        );
+        if grant.read_project_files {
+            detail.push_str("可在保存时读取该项目内的其他文本文件。");
+        }
+        if let Some(port) = grant.port {
+            detail.push_str(&format!(
+                "\n可探测 127.0.0.1:{port}，并在保存时将上述内容发送给该端口的监听程序。请确认程序可信，端口不验证身份。"
+            ));
+        }
+        let choice = cx.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("授权编辑器扩展 {}？", manifest.id),
+            Some(&detail),
+            &["取消", "授权并安装"],
+        ).await?;
+        if choice != 1 {
+            return Ok(());
+        }
+    }
+    store.update(cx, |store, cx| store.install_editor_extension(manifest, wasm, grant, cx)).await
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
@@ -612,7 +631,7 @@ impl ExtensionsPage {
                         || features.iter().any(|feature| !feature.is_deprecated()))
             });
         let installed_row = |(index, extension): (usize, &ExtensionIndexEntry)| {
-            let remote_index = (!extension.dev).then(|| {
+            let remote_index = (!extension.dev && extension.manifest.editor.is_none()).then(|| {
                 self.remote_extensions
                     .iter()
                     .position(|remote| remote.id == extension.manifest.id)
@@ -629,7 +648,7 @@ impl ExtensionsPage {
                 installed_rows.map(installed_row).collect()
             }
             ExtensionFilter::All => installed_rows
-                .filter(|(_, extension)| extension.dev)
+                .filter(|(_, extension)| extension.dev || extension.manifest.editor.is_some())
                 .map(installed_row)
                 .chain(remote_rows.map(remote_row))
                 .collect(),
@@ -1372,6 +1391,14 @@ impl Render for ExtensionsPage {
                             .gap_1p5()
                             .justify_between()
                             .child(Headline::new("扩展").size(HeadlineSize::Large))
+                            .child(
+                                Button::new("install-local-extension", "安装本地扩展")
+                                    .style(ButtonStyle::Outlined)
+                                    .size(ButtonSize::Medium)
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(InstallLocalExtension), cx)
+                                    }),
+                            )
                             .child(
                                 Button::new("install-dev-extension", "安装开发扩展")
                                     .style(ButtonStyle::Outlined)

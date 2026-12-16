@@ -9,13 +9,27 @@ use crate::{
 use gpui::prelude::FluentBuilder;
 use gpui::{Context, DismissEvent, Entity, Focusable as _, Pixels, Point, Subscription, Window};
 use project::DisableAiSettings;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use text::PointUtf16;
 use workspace::OpenInTerminal;
 use zed_actions::agent::AddSelectionToThread;
 use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };
+
+pub struct ExtensionMenuProvider(pub fn(&str, &gpui::App) -> Vec<(String, Arc<str>)>);
+
+impl gpui::Global for ExtensionMenuProvider {}
+
+fn extension_menu(editor: &Editor, cx: &gpui::App) -> Vec<(String, Arc<str>)> {
+    if editor.read_only(cx) || !editor.project.as_ref().is_some_and(|project| project.read(cx).is_local()) {
+        return Vec::new();
+    }
+    let Some(provider) = cx.try_global::<ExtensionMenuProvider>() else { return Vec::new() };
+    let Some(language) = editor.buffer().read(cx).as_singleton()
+        .and_then(|buffer| buffer.read(cx).language()) else { return Vec::new() };
+    (provider.0)(language.name().as_ref(), cx)
+}
 
 #[derive(Debug)]
 pub enum MenuPosition {
@@ -244,7 +258,9 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
-        ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
+        let extension_items = extension_menu(editor, cx);
+        let editor_handle = cx.entity();
+        ui::ContextMenu::build(window, cx, |menu, window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
                 .action("转到定义", Box::new(GoToDefinition::default()))
@@ -293,6 +309,21 @@ pub fn deploy_context_menu(
                 })
                 .action_disabled_when(!has_reveal_target, "在终端中打开", Box::new(OpenInTerminal))
                 .action_disabled_when(!has_git_repo, "查看文件历史", Box::new(git::FileHistory));
+            let mut builder = builder.when(!extension_items.is_empty(), |menu| menu.separator());
+            for (label, text) in extension_items {
+                builder = builder.entry(label, None, window.handler_for(&editor_handle, move |editor, window, cx| {
+                    // A menu can outlive the extension instance that registered it.
+                    if !extension_menu(editor, cx).iter().any(|(_, current)| Arc::ptr_eq(current, &text)) {
+                        return;
+                    }
+                    let selections = editor.selections.all_anchors(&editor.display_snapshot(cx));
+                    editor.transact(window, cx, |editor, _, cx| {
+                        editor.edit(selections.iter().map(|selection| {
+                            (selection.start..selection.start, text.clone())
+                        }), cx);
+                    });
+                }));
+            }
             match focus {
                 Some(focus) => builder.context(focus),
                 None => builder,

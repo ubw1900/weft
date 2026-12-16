@@ -14,7 +14,6 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#AppSetupName}
 Compression=lzma
 SolidCompression=yes
-AppMutex={code:GetAppMutex}
 SetupMutex={#AppMutex}Setup
 ; WizardImageFile="{#ResourcesDir}\inno-100.bmp,{#ResourcesDir}\inno-125.bmp,{#ResourcesDir}\inno-150.bmp,{#ResourcesDir}\inno-175.bmp,{#ResourcesDir}\inno-200.bmp,{#ResourcesDir}\inno-225.bmp,{#ResourcesDir}\inno-250.bmp"
 ; WizardSmallImageFile="{#ResourcesDir}\inno-small-100.bmp,{#ResourcesDir}\inno-small-125.bmp,{#ResourcesDir}\inno-small-150.bmp,{#ResourcesDir}\inno-small-175.bmp,{#ResourcesDir}\inno-small-200.bmp,{#ResourcesDir}\inno-small-225.bmp,{#ResourcesDir}\inno-small-250.bmp"
@@ -29,7 +28,7 @@ VersionInfoVersion={#Version}
 ShowLanguageDialog=auto
 WizardStyle=modern
 
-CloseApplications=force
+CloseApplications=yes
 
 #if GetEnv("ZED_SIGN_BUNDLE") != ""
 SignTool=Defaultsign
@@ -1317,7 +1316,15 @@ var
   NewPath: string;
   i: Integer;
 begin
-  if not CurUninstallStep = usUninstall then begin
+  // AppMutex in [Setup] would block installation before Restart Manager can close Weft.
+  if CurUninstallStep = usAppMutexCheck then begin
+    while CheckForMutexes('{#AppMutex}') do begin
+      if SuppressibleMsgBox(FmtMessage(SetupMessage(msgUninstallAppRunningError), ['{#AppName}']),
+          mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then
+        Abort;
+    end;
+  end;
+  if CurUninstallStep <> usUninstall then begin
     exit;
   end;
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Path)
@@ -1373,14 +1380,6 @@ begin
       SaveStringToFile(ExpandConstant('{app}\updates\versions.txt'), '{#Version}' + #13#10, True);
     end
   end;
-end;
-
-function GetAppMutex(Param: string): string;
-begin
-  if IsUpdating() then
-    Result := ''
-  else
-    Result := '{#AppMutex}';
 end;
 
 function GetInstallDir(Param: string): string;

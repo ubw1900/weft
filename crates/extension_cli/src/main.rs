@@ -441,6 +441,7 @@ mod tests {
         ExtensionManifest {
             id: "test".into(),
             name: "Test Extension".to_string(),
+            editor: None,
             version: "1.0.0".into(),
             schema_version: SchemaVersion::ZERO,
             description: Some("A test extension".to_string()),

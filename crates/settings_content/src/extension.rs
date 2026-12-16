@@ -24,6 +24,9 @@ pub struct ExtensionSettingsContent {
     /// Default: true
     #[serde(default = "default_true")]
     pub suggest_extensions: bool,
+    /// Local editor extensions, keyed by extension ID. Project settings never grant access.
+    #[serde(default)]
+    pub editor_extensions: HashMap<Arc<str>, EditorExtensionSettings>,
     /// The capabilities granted to extensions.
     pub granted_extension_capabilities: Option<Vec<ExtensionCapabilityContent>>,
 }
@@ -35,8 +38,25 @@ impl Default for ExtensionSettingsContent {
             auto_update_extensions: HashMap::default(),
             suggest_extensions: true,
             granted_extension_capabilities: None,
+            editor_extensions: HashMap::default(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct EditorExtensionSettings {
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub options: serde_json::Value,
+    pub approved: Option<EditorExtensionGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct EditorExtensionGrant {
+    pub source: String,
+    pub languages: Vec<String>,
+    pub read_project_files: bool,
+    pub port: Option<u16>,
 }
 
 /// A capability for an extension.

@@ -351,6 +351,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "zed-ruby".into(),
                 ExtensionIndexEntry {
                     manifest: Arc::new(ExtensionManifest {
+                        editor: None,
                         id: "zed-ruby".into(),
                         name: "Zed Ruby".into(),
                         version: "1.0.0".into(),
@@ -384,6 +385,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 "zed-monokai".into(),
                 ExtensionIndexEntry {
                     manifest: Arc::new(ExtensionManifest {
+                        editor: None,
                         id: "zed-monokai".into(),
                         name: "Zed Monokai".into(),
                         version: "2.0.0".into(),
@@ -570,6 +572,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         "zed-gruvbox".into(),
         ExtensionIndexEntry {
             manifest: Arc::new(ExtensionManifest {
+                editor: None,
                 id: "zed-gruvbox".into(),
                 name: "Zed Gruvbox".into(),
                 version: "1.0.0".into(),
@@ -4141,6 +4144,7 @@ struct FakeExtension;
 impl Extension for FakeExtension {
     fn manifest(&self) -> Arc<ExtensionManifest> {
         Arc::new(ExtensionManifest {
+            editor: None,
             id: "fake-extension".into(),
             name: "Fake Extension".to_string(),
             version: "1.0.0".into(),

@@ -240,7 +240,7 @@ impl ExtensionCard {
         kind: LocalExtensionKind,
     ) -> ExtensionCardActions {
         let is_dev = kind == LocalExtensionKind::Dev;
-        let rebuild = is_dev.then(|| {
+        let rebuild = (is_dev && extension.editor.is_none()).then(|| {
             Button::new(
                 SharedString::from(format!("rebuild-{}", extension.id)),
                 "重新构建",
@@ -474,6 +474,7 @@ impl Component for ExtensionCard {
             Arc::new(ExtensionManifest {
                 // Fake ID which will never be accepted during publishing
                 id: "zed-demo-theme".into(),
+                editor: None,
                 name: "本地主题".to_owned(),
                 version: "0.1.0".into(),
                 schema_version: SchemaVersion::ZERO,

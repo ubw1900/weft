@@ -1,4 +1,7 @@
 mod capability_granter;
+mod editor_extensions;
+pub use editor_extensions::{EditorNotification, EditorStatus};
+pub use capability_granter::requested_editor_grant;
 pub mod extension_settings;
 pub mod headless_host;
 pub mod wasm_host;
@@ -166,6 +169,8 @@ pub struct ExtensionStore {
     pub modified_extensions: HashSet<Arc<str>>,
     pub wasm_host: Arc<WasmHost>,
     pub wasm_extensions: Vec<(Arc<ExtensionManifest>, WasmExtension)>,
+    editor_extensions: BTreeMap<Arc<str>, editor_extensions::Session>,
+    editor_installs: BTreeMap<Arc<str>, editor_extensions::PendingInstall>,
     pub tasks: Vec<Task<()>>,
     pub(crate) remote_clients: HashMap<EntityId, RemoteClientState>,
     pub(crate) initial_index_load: Shared<Task<()>>,
@@ -339,6 +344,7 @@ pub fn init(
     });
 
     cx.set_global(GlobalExtensionStore(store));
+    editor_extensions::init(cx);
 
     cx.observe_new::<Project>(|project, _window, cx| {
         let Some(client) = project.remote_client() else {
@@ -397,6 +403,8 @@ impl ExtensionStore {
                 cx,
             ),
             wasm_extensions: Vec::new(),
+            editor_extensions: BTreeMap::default(),
+            editor_installs: BTreeMap::default(),
             fs,
             http_client,
             reload_tx,
@@ -584,7 +592,8 @@ impl ExtensionStore {
         self.extension_index
             .extensions
             .values()
-            .filter_map(|extension| extension.dev.then_some(&extension.manifest))
+            .filter(|entry| entry.dev && entry.manifest.editor.is_none())
+            .map(|entry| &entry.manifest)
     }
 
     pub fn extension_manifest_for_id(&self, extension_id: &str) -> Option<&Arc<ExtensionManifest>> {
@@ -688,7 +697,9 @@ impl ExtensionStore {
             .extension_index
             .extensions
             .iter()
-            .filter(|(id, entry)| !entry.dev && extension_settings.should_auto_update(id))
+            .filter(|(id, entry)| {
+                !entry.dev && entry.manifest.editor.is_none() && extension_settings.should_auto_update(id)
+            })
             .map(|(id, _)| id.as_ref())
             .collect::<Vec<_>>()
             .join(",");
@@ -1121,6 +1132,7 @@ impl ExtensionStore {
         cx.spawn(async move |this, cx| {
             let mut extension_manifest =
                 ExtensionManifest::load(fs.clone(), &extension_source_path).await?;
+            anyhow::ensure!(extension_manifest.editor.is_none(), "请先单独编译编辑器扩展，再使用“安装本地扩展”");
             let extension_id = extension_manifest.id.clone();
 
             if let Some(uninstall_task) = this
@@ -1223,6 +1235,7 @@ impl ExtensionStore {
         cx.notify();
         let compile = cx.background_spawn(async move {
             let mut manifest = ExtensionManifest::load(fs.clone(), &path).await?;
+            anyhow::ensure!(manifest.editor.is_none(), "请在编辑器外单独编译此扩展");
             builder
                 .compile_extension(&path, &mut manifest, CompileExtensionOptions::dev(), fs)
                 .await
@@ -1378,6 +1391,9 @@ impl ExtensionStore {
         let mut grammars_to_remove = Vec::new();
         let mut server_removal_tasks = Vec::with_capacity(extensions_to_unload.len());
         for extension_id in &extensions_to_unload {
+            if !self.editor_installs.contains_key(extension_id) {
+                self.editor_extensions.remove(extension_id);
+            }
             let Some(extension) = old_index.extensions.get(extension_id) else {
                 continue;
             };
@@ -1552,6 +1568,14 @@ impl ExtensionStore {
             .filter_map(|name| new_index.extensions.get(name).cloned())
             .collect::<Vec<_>>();
         self.extension_index = new_index;
+        // Subscribe before waiting for unrelated theme and language-server loading.
+        for entry in &extension_entries {
+            if !entry.dev && entry.manifest.editor.is_some() && entry.manifest.lib.kind.is_some()
+                && !self.editor_installs.contains_key(&entry.manifest.id)
+            {
+                self.start_editor_extension(entry.manifest.clone(), cx);
+            }
+        }
         cx.notify();
         cx.emit(Event::ExtensionsUpdated);
         if remote_sync_changed {
@@ -1611,10 +1635,9 @@ impl ExtensionStore {
 
             let mut wasm_extensions = Vec::new();
             for extension in extension_entries {
-                if extension.manifest.lib.kind.is_none() {
+                if extension.manifest.lib.kind.is_none() || extension.manifest.editor.is_some() {
                     continue;
-                };
-
+                }
                 let extension_path = root_dir.join(extension.manifest.id.as_ref());
                 let wasm_extension = WasmExtension::load(
                     &extension_path,

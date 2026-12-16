@@ -8,6 +8,16 @@ pub use process_exec_capability::*;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorManifest {
+    pub api_version: u32,
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub read_project_files: bool,
+    pub local_tcp_port: Option<u16>,
+}
+
 /// A capability for an extension.
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

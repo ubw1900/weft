@@ -15,7 +15,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use util::rel_path::RelPathBuf;
 
-use crate::ExtensionCapability;
+use crate::{EditorManifest, ExtensionCapability};
 
 /// This is the old version of the extension manifest, from when it was `extension.json`.
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
@@ -73,6 +73,8 @@ pub struct ExtensionManifest {
     pub authors: Vec<String>,
     #[serde(default)]
     pub lib: LibManifestEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorManifest>,
 
     #[serde(default)]
     pub themes: Vec<RelPathBuf>,
@@ -255,6 +257,28 @@ pub struct LanguageModelProviderManifestEntry {
 }
 
 impl ExtensionManifest {
+    pub fn validate_editor(&self) -> Result<()> {
+        if let Some(editor) = &self.editor {
+            anyhow::ensure!(editor.api_version == 1, "不支持的编辑器接口版本 {}", editor.api_version);
+            anyhow::ensure!(
+                !self.id.is_empty() && self.id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+                "无效的编辑器扩展标识：{}", self.id
+            );
+            anyhow::ensure!(
+                !editor.languages.is_empty() && editor.languages.iter().all(|name| !name.trim().is_empty())
+                    && editor.local_tcp_port != Some(0),
+                "编辑器扩展的语言或本机端口无效"
+            );
+            anyhow::ensure!(
+                self.language_servers.is_empty() && self.context_servers.is_empty()
+                    && self.slash_commands.is_empty() && self.language_model_providers.is_empty()
+                    && self.capabilities.is_empty(),
+                "编辑器接口不能与其他 Wasm 扩展入口或权限混用"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn load(fs: Arc<dyn Fs>, extension_dir: &Path) -> Result<Self> {
         let extension_name = extension_dir
             .file_name()
@@ -266,9 +290,11 @@ impl ExtensionManifest {
             let manifest_content = fs.load(&extension_manifest_path).await.with_context(|| {
                 format!("正在加载 {extension_name} 扩展.toml, {extension_manifest_path:?}")
             })?;
-            toml::from_str(&manifest_content).map_err(|err| {
+            let manifest: Self = toml::from_str(&manifest_content).map_err(|err| {
                 anyhow!("Invalid extension.toml for extension {extension_name}:\n{err}")
-            })
+            })?;
+            manifest.validate_editor()?;
+            Ok(manifest)
         } else if let extension_manifest_path = extension_manifest_path.with_extension("json")
             && fs.is_file(&extension_manifest_path).await
         {
@@ -423,6 +449,7 @@ fn manifest_from_old_manifest(
         authors: manifest_json.authors,
         schema_version: SchemaVersion::ZERO,
         lib: Default::default(),
+        editor: None,
         themes: {
             let mut themes = manifest_json.themes.into_values().collect::<Vec<_>>();
             themes.sort_unstable();
@@ -468,6 +495,7 @@ mod tests {
             repository: None,
             authors: vec![],
             lib: Default::default(),
+            editor: None,
             themes: vec![],
             icon_themes: vec![],
             languages: vec![],

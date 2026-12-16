@@ -109,6 +109,14 @@ impl PartialEq for ProjectTransaction {
 
 impl EventEmitter<BufferStoreEvent> for BufferStore {}
 
+pub struct LocalBufferSaved {
+    pub file: Arc<File>,
+    pub language: Option<language::LanguageName>,
+    pub text: language::Rope,
+}
+
+impl EventEmitter<LocalBufferSaved> for BufferStore {}
+
 impl RemoteBufferStore {
     pub fn wait_for_remote_buffer(
         &mut self,
@@ -404,7 +412,7 @@ impl LocalBufferStore {
                 .is_some_and(|file| file.disk_state() == DiskState::New);
 
         let save = worktree.update(cx, |worktree, cx| {
-            worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+            worktree.write_file(path, text.clone(), line_ending, encoding, has_bom, cx)
         });
 
         cx.spawn(async move |this, cx| {
@@ -432,18 +440,24 @@ impl LocalBufferStore {
                 }
             })?;
             if has_changed_file {
-                buffer_handle.update(cx, |buffer, cx| buffer.file_updated(new_file, cx));
+                buffer_handle.update(cx, |buffer, cx| buffer.file_updated(new_file.clone(), cx));
             }
             // Report the new path before the save, so that observers like language servers know
             // the document by its new path when they learn about the save.
+            let saved_as = old_file.is_some();
             if let Some(old_file) = old_file {
                 this.update(cx, |this, cx| {
                     this.did_change_buffer_file_path(buffer_handle.clone(), old_file, cx)
                 })?;
             }
-            buffer_handle.update(cx, |buffer, cx| {
+            let language = buffer_handle.update(cx, |buffer, cx| {
                 buffer.did_save(version.clone(), mtime, cx);
+                // Language loading for the new path may still be pending after Save As.
+                if saved_as { None } else { buffer.language().map(|language| language.name()) }
             });
+            this.update(cx, |_, cx| {
+                cx.emit(LocalBufferSaved { file: new_file, language, text });
+            })?;
             Ok(())
         })
     }

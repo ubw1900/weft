@@ -1,5 +1,6 @@
 mod app_menus;
 pub mod edit_prediction_registry;
+mod editor_extensions;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
@@ -395,6 +396,11 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
 }
 
 pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
+    cx.set_global(editor::ExtensionMenuProvider(|language, cx| {
+        ExtensionStore::try_global(cx)
+            .map(|store| store.read(cx).editor_menu(language))
+            .unwrap_or_default()
+    }));
     let mut _on_close_subscription = bind_on_window_closed(cx);
     cx.observe_global::<SettingsStore>(move |cx| {
         // A 1.92 regression causes unused-assignment to trigger on this variable.
@@ -577,6 +583,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
+        let extension_status = editor_extensions::attach(workspace, window, cx);
         let model_monitor_button = cx.new(|_| model_monitor_ui::ModelMonitorButton);
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(lsp_button, window, cx);
@@ -585,6 +592,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_left_item(git_blame_status, window, cx);
             status_bar.add_left_item(merge_conflict_indicator, window, cx);
             status_bar.add_left_item(activity_indicator, window, cx);
+            if let Some(extension_status) = extension_status {
+                status_bar.add_right_item(extension_status, window, cx);
+            }
             status_bar.add_right_item(model_monitor_button, window, cx);
             status_bar.add_right_item(edit_prediction_ui, window, cx);
             status_bar.add_right_item(active_buffer_encoding, window, cx);

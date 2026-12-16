@@ -1,0 +1,23 @@
+package zed-lite:editor@1.0.0;
+
+world editor-extension {
+    record menu-item {
+        label: string,
+        insert-text: string,
+    }
+    record registration {
+        status-label: string,
+        menu: list<menu-item>,
+        probe-interval-ms: option<u32>,
+    }
+    record connection-status {
+        tooltip: string,
+        notification: option<string>,
+    }
+
+    import read-project-file: func(path: string) -> result<tuple<string, string>, string>;
+    import request-local-tcp: func(payload: list<u8>) -> result<list<u8>, string>;
+    export initialize: func(settings: string) -> result<registration, string>;
+    export on-probe: func(connected: bool) -> connection-status;
+    export on-document-saved: func(path: string, language: string, content: string) -> result<string, string>;
+}

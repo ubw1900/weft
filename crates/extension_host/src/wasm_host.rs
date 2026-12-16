@@ -1,3 +1,5 @@
+pub(crate) mod editor;
+pub(crate) mod editor_io;
 pub mod wit;
 
 use crate::capability_granter::CapabilityGranter;
@@ -550,6 +552,9 @@ impl WasmHost {
         manifest: &Arc<ExtensionManifest>,
         cx: &AsyncApp,
     ) -> Task<Result<WasmExtension>> {
+        if manifest.editor.is_some() {
+            return Task::ready(Err(anyhow!("编辑器扩展必须通过本地授权入口加载")));
+        }
         let this = self.clone();
         let manifest = manifest.clone();
         let executor = cx.background_executor().clone();

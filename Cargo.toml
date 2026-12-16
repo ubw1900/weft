@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/zed_lite_editor_api"]
 members = [
     "crates/acp_thread",
     "crates/acp_tools",

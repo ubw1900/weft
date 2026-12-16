@@ -4,6 +4,21 @@ use anyhow::{Result, bail};
 use extension::{ExtensionCapability, ExtensionManifest};
 use url::Url;
 
+pub fn requested_editor_grant(
+    editor: &extension::EditorManifest,
+    wasm: &[u8],
+    settings: &settings::EditorExtensionSettings,
+) -> Result<settings::EditorExtensionGrant> {
+    let port = editor.local_tcp_port.map(|default| settings.port.unwrap_or(default));
+    anyhow::ensure!(port != Some(0), "扩展端口必须在 1–65535 之间");
+    Ok(settings::EditorExtensionGrant {
+        source: format!("blake3:{}", blake3::hash(wasm)),
+        languages: editor.languages.clone(),
+        read_project_files: editor.read_project_files,
+        port,
+    })
+}
+
 pub struct CapabilityGranter {
     granted_capabilities: Vec<ExtensionCapability>,
     manifest: Arc<ExtensionManifest>,
@@ -18,6 +33,18 @@ impl CapabilityGranter {
             granted_capabilities,
             manifest,
         }
+    }
+
+    pub(crate) fn grant_editor(
+        editor: &extension::EditorManifest,
+        wasm: &[u8],
+        settings: &settings::EditorExtensionSettings,
+    ) -> Result<settings::EditorExtensionGrant> {
+        let requested = requested_editor_grant(editor, wasm, settings)?;
+        if settings.approved.as_ref() != Some(&requested) {
+            bail!("扩展程序或权限已变更，请通过“安装本地扩展”重新授权");
+        }
+        Ok(requested)
     }
 
     pub fn grant_exec(
@@ -94,6 +121,7 @@ mod tests {
     fn extension_manifest() -> ExtensionManifest {
         ExtensionManifest {
             id: "test".into(),
+            editor: None,
             name: "Test".to_string(),
             version: "1.0.0".into(),
             schema_version: SchemaVersion::ZERO,
