@@ -10,12 +10,12 @@
 
 ## 已删除的 crate
 
-相对共同基点，本分支删除了以下 crate；已确认的删除保持删除。仅比较 `origin/main` 与 `HEAD` 的目录差集会混入上游新增模块，不能直接当作精简删除清单。
+相对共同基点，本分支删除了以下 crate；已确认的删除保持删除。仅比较目标正式版与 `HEAD` 的目录差集会混入上游新增模块，不能直接当作精简删除清单。
 
 重新生成候选列表（PowerShell，仍须结合历史和调用链核实）：
 
 ```powershell
-$base = git merge-base HEAD origin/main
+$base = git merge-base HEAD <release-sha>  # 替换为 SKILL.md 第 1 步锁定的正式版提交哈希
 $before = git ls-tree -d --name-only $base crates/
 $head = git ls-tree -d --name-only HEAD crates/
 $before | Where-Object { $_ -notin $head }
@@ -35,7 +35,7 @@ $before | Where-Object { $_ -notin $head }
 
 ## AI 部分（已核对代码）
 
-用户已确认已砍功能不再需要。本节以本分支 `3b41c8a16a` 为初始核对快照，并在本次合并前结合 `747999228f` 的历史补记 `114a6eb53c` 的沙箱删除。结合 `git diff origin/main...HEAD`、现有模块声明、初始化/注册入口和调用链确认；这是静态核对，不代表运行验证。以后合并时重新核实，不能凭文件名、diff 行数或旧清单推断功能状态。清单记录已确认的精简边界，不是全部变更的白名单；每次合并仍须逐项审查本次全部变更文件，清单未覆盖的行为要沿入口和调用链分析。
+用户已确认已砍功能不再需要。本节以本分支 `3b41c8a16a` 为初始核对快照，并在本次合并前结合 `747999228f` 的历史补记 `114a6eb53c` 的沙箱删除。当时结合 `git diff origin/main...HEAD`、现有模块声明、初始化/注册入口和调用链确认；这是静态核对，不代表运行验证。以后合并时用 `git diff <release-sha>...HEAD` 和现有调用链重新核实，不能凭文件名、diff 行数或旧清单推断功能状态。清单记录已确认的精简边界，不是全部变更的白名单；每次合并仍须逐项审查本次全部变更文件，清单未覆盖的行为要沿入口和调用链分析。
 
 ### 已移除的功能与入口
 

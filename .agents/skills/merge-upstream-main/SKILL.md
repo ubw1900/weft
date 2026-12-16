@@ -1,9 +1,11 @@
 ---
 name: merge-upstream-main
-description: 把上游 zed 的 origin/main 合并进精简版分支 zed-lite。按精简边界合入已有功能的修复和必要依赖重构，拒绝恢复已删功能或引入无关新模块；分析冲突后停下汇报、不提交。Use when the user asks to pull or merge remote main, sync upstream, merge upstream into zed-lite, or resolve conflicts from such a merge (拉取 main、合并 main、同步上游、合并冲突).
+description: 把上游 Zed 最新正式版合并进精简版分支 zed-lite，暂不合入发布后的提交。按精简边界合入已有功能的修复和必要依赖重构，拒绝恢复已删功能或引入无关新模块；分析冲突后停下汇报、不提交。Use when the user asks to pull or merge remote main, sync upstream, merge the latest stable release into zed-lite, or resolve conflicts from such a merge (拉取 main、合并 main、同步上游、合并最新正式版、合并冲突).
 ---
 
-# 合并上游 main 到 zed-lite
+# 合并上游最新正式版到 zed-lite
+
+即使用户说“合并 main”，也只合并截至最新正式版标签的代码。发布后尚未进入正式版的提交（包括小修复）留到后续正式版再合入。
 
 `zed-lite` 是上游 zed 的精简版：已确认删除的 crate 和功能以清单为准，AI 部分（`agent*`、`language_model*`、`edit_prediction*`）改动很多。合并目标：吸收上游修复和被依赖的重构，不带回已删的模块和功能，并让本分支和上游的差异尽量小。
 
@@ -26,26 +28,38 @@ description: 把上游 zed 的 origin/main 合并进精简版分支 zed-lite。�
 
 ```powershell
 git branch --show-current   # 必须是 zed-lite
-git status --short          # 必须为空，否则停下问用户
-git fetch origin main
+git status --short          # 发起新合并前必须为空，否则停下问用户
 ```
+
+查询 [Zed 最新正式版](https://api.github.com/repos/zed-industries/zed/releases/latest)，确认 `draft` 和 `prerelease` 均为 `false`，且 `tag_name` 格式为 `v数字.数字.数字`。用该标签替换 `<tag>`，只拉取这个标签：
+
+```powershell
+git fetch --no-tags origin "refs/tags/<tag>"
+git rev-parse --verify 'FETCH_HEAD^{commit}'
+```
+
+逐条执行，查询、校验、拉取或解析失败就停下汇报，禁止改用 `origin/main`。记录标签和解析出的完整提交哈希，后文的 `<release-sha>` 一律替换为这个固定值。
+
+若用户要求继续处理已有合并冲突，核对 `git rev-parse MERGE_HEAD` 与该值一致后直接进入第 4 步，否则停下请用户确认。
+
+执行 `git merge-base --is-ancestor <release-sha> HEAD`：退出码 0 表示已包含该正式版，直接汇报并结束，不回退现有提交；1 才继续预分析，其他退出码停下汇报错误。
 
 ### 2. 预分析
 
 ```powershell
-git rev-list --left-right --count HEAD...origin/main
-git log --oneline HEAD..origin/main
-git diff --name-status HEAD...origin/main
+git rev-list --left-right --count HEAD...<release-sha>
+git log --oneline HEAD..<release-sha>
+git diff --name-status HEAD...<release-sha>
 ```
 
 - 提交信息用于初步判断修复、重构或新功能；最终以 diff、代码入口和调用链为准。逐项审查本次全部变更文件，`lite-scope.md` 是已确认的精简边界，不是审查白名单；清单未提及的改动也不能跳过。
-- 找出上游新增的目录，尤其是 HEAD 里不存在的 `crates/<name>/`；用 `git merge-base HEAD origin/main` 和历史区分“本分支已删除”与“上游后来新增”，不能只按两端目录差集判断。
-- 落后的提交太多（例如超过 200 个）时，建议用户分段合并到中间提交（`git merge <sha>`），并提醒以后勤合并。
+- 找出上游新增的目录，尤其是 HEAD 里不存在的 `crates/<name>/`；用 `git merge-base HEAD <release-sha>` 和历史区分“本分支已删除”与“上游后来新增”，不能只按两端目录差集判断。
+- 待合入的提交太多（例如超过 200 个）时，可分批审查，合并目标仍是同一个正式版提交。
 
 ### 3. 合并但不提交
 
 ```powershell
-git merge --no-ff --no-commit origin/main
+git merge --no-ff --no-commit <release-sha>
 ```
 
 需要放弃时用 `git merge --abort`。
@@ -75,7 +89,7 @@ git merge --no-ff --no-commit origin/main
 
 **内容冲突**
 
-1. 弄清上游意图：`git log --oneline HEAD..origin/main -- <file>`，`git show <sha> -- <file>`。上游完整版本：`git show origin/main:<path>`。
+1. 弄清上游意图：`git log --oneline HEAD..<release-sha> -- <file>`，`git show <sha> -- <file>`。正式版完整文件：`git show <release-sha>:<path>`。
 2. 理解本分支实现：用 `SembleSearch`（英文 query）找对应实现和调用方，用 `SembleFindRelated` 扩展，用 `Read` 确认。AI 部分必须把调用链追踪完整再决定，不能简单选 ours 或 theirs。
 3. 按优先级取舍：
    - 和精简无关的地方，用上游写法（减少以后的冲突）。
@@ -114,15 +128,15 @@ cargo check
 
 ### 6. 收尾
 
-- 更新 [lite-scope.md](lite-scope.md)：合并基点、新拒绝的 crate/功能/设置项、因被依赖而合入的 crate。
+- 更新 [lite-scope.md](lite-scope.md)：本次正式版标签及提交哈希、新拒绝的 crate/功能/设置项、因被依赖而合入的 crate。
 - **不执行 `git commit`**，停下按下面的模板汇报，由用户确认后自己提交。
 
 ## 汇报模板
 
 ```markdown
-## 合并 origin/main 汇报
+## 合并上游正式版 <tag> 汇报
 
-上游范围：<旧基点>..<origin/main sha>，共 N 个提交。
+上游范围：HEAD..<release-sha>，共 N 个待合入提交。
 
 ### 跳过的新 crate / 功能
 - <crate 或功能>：<理由>
