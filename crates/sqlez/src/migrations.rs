@@ -26,17 +26,44 @@ pub struct UnknownMigrationsError {
     completed: usize,
 }
 
-/// Whether a migration only creates tables or indexes, or adds columns. A version of the app
-/// that doesn't know such a migration still works, because its queries name their columns.
-/// A unique index isn't additive: rows that the older version inserts can violate it.
+/// Older writers omit new columns. Only accept additions whose omission is safe;
+/// a CHECK can constrain existing columns and a unique index can reject old writes.
 fn is_additive_migration(migration: &str) -> bool {
     migration.split(';').all(|statement| {
-        let mut words = statement.split_whitespace().map(str::to_ascii_uppercase);
-        match words.next().as_deref() {
-            None => true,
-            Some("CREATE") => matches!(words.next().as_deref(), Some("TABLE" | "INDEX")),
-            Some("ALTER") => {
-                words.next().as_deref() == Some("TABLE") && words.nth(1).as_deref() == Some("ADD")
+        let statement = statement.to_ascii_uppercase();
+        let words = statement
+            .split(|character: char| {
+                character.is_ascii_whitespace() || matches!(character, '(' | ')')
+            })
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        match words.as_slice() {
+            [] => true,
+            ["CREATE", "TABLE" | "INDEX", ..] => true,
+            ["ALTER", "TABLE", _, "ADD", column @ ..] => {
+                let column = column.strip_prefix(&["COLUMN"]).unwrap_or(column);
+                let [_, column_type, constraints @ ..] = column else {
+                    return false;
+                };
+                let default = match constraints {
+                    [] | ["NULL"] | ["DEFAULT", "NULL"] => {
+                        return matches!(*column_type, "INT" | "INTEGER" | "REAL" | "TEXT" | "BLOB" | "ANY");
+                    }
+                    ["DEFAULT", value]
+                    | ["NOT", "NULL", "DEFAULT", value]
+                    | ["DEFAULT", value, "NOT", "NULL"] => *value,
+                    _ => return false,
+                };
+                if default.parse::<i64>().is_ok() || matches!(default, "TRUE" | "FALSE") {
+                    return matches!(*column_type, "INT" | "INTEGER" | "REAL" | "ANY");
+                }
+                matches!(*column_type, "TEXT" | "ANY")
+                    && ['\'', '"'].into_iter().any(|quote| {
+                        default
+                            .strip_prefix(quote)
+                            .and_then(|literal| literal.strip_suffix(quote))
+                            .is_some_and(|literal| !literal.contains(quote))
+                    })
             }
             _ => false,
         }

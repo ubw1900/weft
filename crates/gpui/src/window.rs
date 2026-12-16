@@ -1635,28 +1635,21 @@ impl WindowImageAtlasCache {
         );
     }
 
-    fn request_drop(
-        &mut self,
-        data: &RenderImage,
-        sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[RenderImageParams],
-        next_painted: &[RenderImageParams],
-    ) {
+    fn request_drop(&mut self, data: &RenderImage, sprite_atlas: &dyn PlatformAtlas) {
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
-            if rendered_painted.contains(&params) || next_painted.contains(&params) {
-                if let Some(tile) = self.resident_tiles.get_mut(&params) {
-                    tile.evict_when_inactive = true;
-                }
+            if let Some(tile) = self.resident_tiles.get_mut(&params)
+                && tile.last_used_frame == self.frame_counter
+            {
+                tile.evict_when_inactive = true;
             } else {
                 self.resident_tiles.remove(&params);
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
-        self.prune_dead_live_images();
     }
 
     fn finish_frame(
@@ -1670,6 +1663,7 @@ impl WindowImageAtlasCache {
         }
         let current_frame = self.frame_counter;
 
+        // Replayed tiles and newly painted tiles share this stamp until the next frame finishes.
         for params in rendered_painted {
             if let Some(tile) = self.resident_tiles.get_mut(params) {
                 tile.last_used_frame = current_frame;
@@ -1684,7 +1678,7 @@ impl WindowImageAtlasCache {
             }
             let image_dropped = live_images
                 .get(&params.image_id)
-                .is_some_and(|weak| weak.strong_count() == 0);
+                .is_none_or(|weak| weak.strong_count() == 0);
             if tile.evict_when_inactive || image_dropped {
                 sprite_atlas.remove(&AtlasKey::from(*params));
                 return false;
@@ -1742,45 +1736,24 @@ impl WindowImageAtlasCache {
                 }
             }
         }
-
-        self.prune_dead_live_images();
     }
 
-    fn reap_dropped_images(
-        &mut self,
-        sprite_atlas: &dyn PlatformAtlas,
-        rendered_painted: &[RenderImageParams],
-        next_painted: &[RenderImageParams],
-    ) {
-        if !self
-            .live_images
-            .values()
-            .any(|weak| weak.strong_count() == 0)
-        {
+    fn reap_dropped_images(&mut self, sprite_atlas: &dyn PlatformAtlas) {
+        let previous_count = self.live_images.len();
+        self.live_images.retain(|_, weak| weak.strong_count() > 0);
+        if self.live_images.len() == previous_count {
             return;
         }
-        let live_images = &self.live_images;
-        self.resident_tiles.retain(|params, _| {
-            let image_dropped = live_images
-                .get(&params.image_id)
-                .is_some_and(|weak| weak.strong_count() == 0);
-            if !image_dropped || rendered_painted.contains(params) || next_painted.contains(params)
+
+        self.resident_tiles.retain(|params, tile| {
+            // finish_frame retires dropped images once cached draws stop referencing them.
+            if tile.last_used_frame == self.frame_counter
+                || self.live_images.contains_key(&params.image_id)
             {
                 return true;
             }
             sprite_atlas.remove(&AtlasKey::from(*params));
             false
-        });
-        self.prune_dead_live_images();
-    }
-
-    fn prune_dead_live_images(&mut self) {
-        let resident_tiles = &self.resident_tiles;
-        self.live_images.retain(|image_id, weak| {
-            weak.strong_count() > 0
-                || resident_tiles
-                    .keys()
-                    .any(|params| params.image_id == *image_id)
         });
     }
 }
@@ -8145,22 +8118,15 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        self.image_atlas_cache.request_drop(
-            &data,
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
-        );
+        self.image_atlas_cache
+            .request_drop(&data, self.sprite_atlas.as_ref());
 
         Ok(())
     }
 
     pub(crate) fn reap_dropped_images(&mut self) {
-        self.image_atlas_cache.reap_dropped_images(
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-            &self.next_frame.painted_images,
-        );
+        self.image_atlas_cache
+            .reap_dropped_images(self.sprite_atlas.as_ref());
     }
 
     #[cfg(test)]
