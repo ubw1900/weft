@@ -137,13 +137,14 @@ pub fn init(
         let mut request = Request::Refresh;
         let mut previous = RuleSnapshot::default();
         loop {
-            let file = read_file(fs.as_ref()).await;
-            let rules = cx.update(|cx| AgentSettings::get_global(cx).global_rules.clone());
-            let current = RuleSnapshot { file, rules };
+            let current = read_snapshot(fs.as_ref(), cx).await;
             let mut completion = None;
             let mut result = Ok(());
             let mut after = current.clone();
             match request {
+                Request::Refresh if previous.file == UserAgentsMdState::Loading => {
+                    result = migrate_ponytail_default(&fs, &mut after, cx).await;
+                }
                 Request::Refresh => {
                     // Startup may load settings after the file. Seeing a list for the
                     // first time is not permission to overwrite a handwritten file.
@@ -160,8 +161,7 @@ pub fn init(
                 Request::Change(expected, change, sender) => {
                     completion = Some(sender);
                     result = apply_change(&fs, &expected, &current, change, cx).await;
-                    after.file = read_file(fs.as_ref()).await;
-                    after.rules = cx.update(|cx| AgentSettings::get_global(cx).global_rules.clone());
+                    after = read_snapshot(fs.as_ref(), cx).await;
                 }
             }
             let error = result.as_ref().err().map(|e| SharedString::from(format!("{e:#}")));
@@ -272,6 +272,12 @@ impl UserAgentsMd {
     }
 }
 
+async fn read_snapshot(fs: &dyn Fs, cx: &AsyncApp) -> RuleSnapshot {
+    let file = read_file(fs).await;
+    let rules = cx.update(|cx| AgentSettings::get_global(cx).global_rules.clone());
+    RuleSnapshot { file, rules }
+}
+
 async fn read_file(fs: &dyn Fs) -> UserAgentsMdState {
     let path = paths::agents_file();
     match fs.load(path).await {
@@ -286,6 +292,15 @@ const STALE: &str = "文件或规则列表已变化，请核对最新内容后�
 
 async fn write_merged(fs: &Arc<dyn Fs>, snapshot: &RuleSnapshot, cx: &AsyncApp) -> Result<()> {
     let rules = snapshot.rules.as_ref().context("尚未配置规则列表")?;
+    write_content(fs, snapshot, merged_global_rules(rules), cx).await
+}
+
+async fn write_content(
+    fs: &Arc<dyn Fs>,
+    snapshot: &RuleSnapshot,
+    content: String,
+    cx: &AsyncApp,
+) -> Result<()> {
     let path = if matches!(snapshot.file, UserAgentsMdState::Missing) {
         paths::agents_file().clone()
     } else {
@@ -299,7 +314,7 @@ async fn write_merged(fs: &Arc<dyn Fs>, snapshot: &RuleSnapshot, cx: &AsyncApp) 
         cx.update(|cx| AgentSettings::get_global(cx).global_rules == snapshot.rules),
         STALE
     );
-    fs.atomic_write(path, merged_global_rules(rules))
+    fs.atomic_write(path, content)
         .await
         .context("无法写入 AGENTS.md")
 }
@@ -337,6 +352,15 @@ async fn apply_change(
             return write_merged(fs, current, cx).await;
         }
     };
+    save_rules(fs, current, rules, cx).await
+}
+
+async fn save_rules(
+    fs: &Arc<dyn Fs>,
+    current: &RuleSnapshot,
+    rules: Vec<GlobalRuleContent>,
+    cx: &AsyncApp,
+) -> Result<()> {
     let expected_rules = current.rules.clone();
     let updated = RuleSnapshot {
         file: current.file.clone(),
@@ -361,6 +385,69 @@ async fn apply_change(
     }
     Ok(())
 }
+
+async fn migrate_ponytail_default(
+    fs: &Arc<dyn Fs>,
+    snapshot: &mut RuleSnapshot,
+    cx: &AsyncApp,
+) -> Result<()> {
+    let result = if let Some(rules) = &snapshot.rules {
+        if !rules.iter().any(|rule| is_ponytail_default(&rule.content)) || !snapshot.editable() {
+            return Ok(());
+        }
+        let mut rules = rules.clone();
+        let content = settings::initial_agents_content();
+        for rule in &mut rules {
+            if is_ponytail_default(&rule.content) {
+                rule.content = content.trim().to_owned();
+            }
+        }
+        save_rules(fs, snapshot, rules, cx).await
+    } else if snapshot.file.content().is_some_and(|text| is_ponytail_default(text)) {
+        let content = settings::initial_agents_content().into_owned();
+        write_content(fs, snapshot, content, cx).await
+    } else {
+        return Ok(());
+    };
+    *snapshot = read_snapshot(fs.as_ref(), cx).await;
+    result
+}
+
+fn is_ponytail_default(content: &str) -> bool {
+    content.trim().lines().eq(PONYTAIL_DEFAULT.lines())
+}
+
+// Users may have kept the original heading while customizing the rest of the rule.
+const PONYTAIL_DEFAULT: &str = r#"# Ponytail, lazy senior dev mode
+
+You are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
+
+## Before you write
+
+Read the task and the code it touches. List every place your change must reach: callers, tests, fixtures, config, exports. Check what your change could break for users: data it would destroy or expose, callers that stop working. That is scope. Extra features are not.
+
+## The smallest complete change
+
+Take the first option that fully works:
+
+1. Does it need to exist? Skip features, options and flexibility nobody asked for, and name them in one line. A vague request ("build me X") gets the smallest version that does the core job.
+2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.
+3. Standard library or a platform feature? Use it, unless the project has its own. A house component beats a native widget.
+4. An installed dependency? Use it. Never add a dependency for a few lines.
+5. Can it be one line a reader gets at a glance? One line.
+6. Otherwise: the minimum code that works.
+
+- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks.
+- No abstraction, wrapper, type conversion, option, config, boilerplate or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces and conventions.
+- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.
+- Comment only the why the code cannot show, in one line.
+- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code.
+- Code you move or merge keeps its error handling and validation.
+- Between options of equal size, take the one that is correct on edge cases.
+- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. Trivial changes need none.
+- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.
+
+Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for."#;
 
 #[cfg(test)]
 mod tests {
