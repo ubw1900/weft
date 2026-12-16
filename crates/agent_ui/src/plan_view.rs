@@ -417,17 +417,17 @@ impl ThreadView {
             return true;
         }
         let thread = self.thread.read(cx);
-        thread.status() != ThreadStatus::Idle
-            && thread
-                .entries()
-                .iter()
-                .rev()
-                .find_map(|entry| match entry {
-                    AgentThreadEntry::UserMessage(message) => Some(message),
-                    _ => None,
-                })
-                .and_then(plan_build_request)
-                .is_some_and(|(build_path, _)| build_path == path)
+        if thread.status() == ThreadStatus::Idle {
+            return false;
+        }
+        let Some(native) = self.as_native_thread(cx) else {
+            return false;
+        };
+        let Some((build_path, follow_up)) = native.read(cx).building_plan_path() else {
+            return false;
+        };
+        build_path == path
+            && (!follow_up || thread.plan().is_some_and(|plan| plan.stats().pending > 0))
     }
 
     fn render_build_button(

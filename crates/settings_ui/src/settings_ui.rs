@@ -5623,7 +5623,7 @@ fn render_fast_context_search(_window: &mut Window, cx: &mut App) -> AnyElement 
                     row.child(
                         IconButton::new("reset-search-toggle", IconName::Undo)
                             .icon_size(IconSize::Small)
-                            .tooltip(Tooltip::text("恢复按价格自动开关，保留模型选择"))
+                            .tooltip(Tooltip::text("恢复默认关闭，保留模型选择"))
                             .on_click(move |_, _, cx| set_enabled(None, cx)),
                     )
                 })

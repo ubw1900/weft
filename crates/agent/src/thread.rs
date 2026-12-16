@@ -487,6 +487,16 @@ pub enum UserMessageContent {
 }
 
 impl UserMessage {
+    fn plan_build_path(&self) -> Option<&Path> {
+        self.content.iter().find_map(|content| match content {
+            UserMessageContent::Mention {
+                uri: MentionUri::Plan { abs_path, .. },
+                ..
+            } => Some(abs_path.as_path()),
+            _ => None,
+        })
+    }
+
     pub fn to_markdown(&self) -> String {
         let mut markdown = String::new();
 
@@ -799,7 +809,7 @@ impl UserMessage {
                 UserMessageContent::Mention {
                     uri: uri @ MentionUri::Plan { .. },
                     ..
-                } => text.push_str(&format!("按照已确认的计划开始实施：{}", uri.as_link())),
+                } => text.push_str(&format!("已确认执行计划：{}", uri.as_link())),
                 UserMessageContent::Mention { uri, .. } => {
                     text.push_str(&uri.as_link().to_string())
                 }
@@ -846,11 +856,18 @@ impl AgentMessage {
                     lines.push(format!("[Assistant]: {text}"));
                 }
                 AgentMessageContent::ToolUse(tool_use) => {
+                    let result = self.tool_results.get(&tool_use.id);
+                    // The snapshot carries unfinished plans without replaying earlier drafts.
+                    if tool_use.name.as_ref() == CreatePlanTool::NAME
+                        && result.is_some_and(|result| !result.is_error)
+                    {
+                        continue;
+                    }
                     lines.push(format!(
                         "[Assistant tool call]: {}({})",
                         tool_use.name, tool_use.raw_input
                     ));
-                    if let Some(result) = self.tool_results.get(&tool_use.id) {
+                    if let Some(result) = result {
                         let label = if result.is_error {
                             "Tool error"
                         } else {
@@ -3236,7 +3253,7 @@ impl Thread {
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
     ) -> Result<Option<SharedString>> {
-        let (fs, plan_path, todos) = this.read_with(cx, |this, cx| {
+        let (fs, plan_path, mut todos) = this.read_with(cx, |this, cx| {
             let todos = this
                 .last_tool_output(UpdateTodosTool::NAME)
                 .and_then(|output| {
@@ -3249,30 +3266,30 @@ impl Thread {
                 todos,
             )
         })?;
-        let unfinished = |todos: &[PlanTodo]| {
-            todos.iter().any(|todo| {
-                matches!(
-                    todo.status,
-                    PlanTodoStatus::Pending | PlanTodoStatus::InProgress
-                )
-            })
-        };
 
         if let Some(path) = plan_path
             && let Some(text) = fs.load(&path).await.log_err()
             && let Some(document) = PlanDocument::parse(&text).log_err()
-            && (document.frontmatter.todos.is_empty() || unfinished(&document.frontmatter.todos))
         {
-            return Ok(Some(
-                format!(
-                    "<plan path=\"{}\">\n{}\n</plan>",
-                    path.display(),
-                    text.trim()
-                )
-                .into(),
-            ));
+            let plan_todos = &document.frontmatter.todos;
+            if plan_todos.is_empty() || plan_todos.iter().any(PlanTodo::is_unfinished) {
+                return Ok(Some(
+                    format!(
+                        "<plan path=\"{}\">\n{}\n</plan>",
+                        path.display(),
+                        text.trim()
+                    )
+                    .into(),
+                ));
+            }
+            // The last tool result can predate completion in the plan file.
+            todos.retain(|todo| {
+                !plan_todos
+                    .iter()
+                    .any(|item| item.id == todo.id && item.content == todo.content)
+            });
         }
-        if !unfinished(&todos) {
+        if !todos.iter().any(PlanTodo::is_unfinished) {
             return Ok(None);
         }
         let todos = serde_json::to_string(&todos)?;
@@ -4132,7 +4149,6 @@ impl Thread {
         let result: Result<ControlFlow<()>> = async {
             let (model, request, kept_start_ix) =
                 this.update(cx, |this, cx| this.prepare_compaction(end_ix, cx))??;
-            let fallback_summary = fallback_compaction_summary(&request.messages);
             let provider = cx
                 .update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
             let stream = futures::select_biased! {
@@ -4191,7 +4207,9 @@ impl Thread {
                 // The request offers the turn's tools to share its cached
                 // prefix, so the model may call one instead of summarizing.
                 log::warn!("压缩模型调用了工具而未返回摘要,改用最近的对话记录");
-                text = fallback_summary;
+                text = this.read_with(cx, |this, _| {
+                    fallback_compaction_summary(&this.messages[..end_ix.min(this.messages.len())])
+                })?;
             }
             let summary = SharedString::from(text);
 
@@ -5599,23 +5617,49 @@ impl Thread {
             .and_then(|result| result.output.as_ref())
     }
 
-    /// The plan being built, when the latest user message is a plan Build request.
-    pub(crate) fn building_plan_path(&self) -> Option<PathBuf> {
-        let message = self
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match &**message {
-                Message::User(message) => Some(message),
-                _ => None,
-            })?;
-        message.content.iter().find_map(|content| match content {
-            UserMessageContent::Mention {
-                uri: MentionUri::Plan { abs_path, .. },
-                ..
-            } => Some(abs_path.clone()),
-            _ => None,
-        })
+    /// The last approved build and whether a later user message needs to resume it.
+    pub fn building_plan_path(&self) -> Option<(&Path, bool)> {
+        if self.is_plan_mode() {
+            return None;
+        }
+        let mut follow_up = false;
+        for message in self.messages.iter().rev() {
+            match &**message {
+                Message::User(message) => {
+                    if let Some(path) = message.plan_build_path() {
+                        return Some((path, follow_up));
+                    }
+                    follow_up |= !message.content.is_empty();
+                }
+                Message::Agent(message) => {
+                    for result in message.tool_results.values() {
+                        if result.is_error {
+                            continue;
+                        }
+                        if result.tool_name.as_ref() == CreatePlanTool::NAME {
+                            return None;
+                        }
+                        if result.tool_name.as_ref() == UpdateTodosTool::NAME
+                            && let Some(todos) = result
+                                .output
+                                .as_ref()
+                                .and_then(|output| output.get("todos")?.as_array())
+                            && !todos.is_empty()
+                            && todos.iter().all(|todo| {
+                                matches!(
+                                    todo.get("status").map(PlanTodoStatus::deserialize),
+                                    Some(Ok(PlanTodoStatus::Completed | PlanTodoStatus::Cancelled))
+                                )
+                            })
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Message::Resume | Message::Compaction(_) => {}
+            }
+        }
+        None
     }
 
     /// The plan file most recently written by `create_plan` in this thread.
@@ -5632,15 +5676,7 @@ impl Thread {
             .iter()
             .rev()
             .find_map(|message| match &**message {
-                Message::User(message) => {
-                    message.content.iter().find_map(|content| match content {
-                        UserMessageContent::Mention {
-                            uri: MentionUri::Plan { abs_path, .. },
-                            ..
-                        } => Some(abs_path.clone()),
-                        _ => None,
-                    })
-                }
+                Message::User(message) => message.plan_build_path().map(Path::to_path_buf),
                 Message::Agent(message) => message
                     .tool_results
                     .values()
@@ -5977,16 +6013,19 @@ const FALLBACK_COMPACTION_SUMMARY_CHARS: usize = 12_000;
 
 /// The tail of the transcript being compacted, kept as the summary when the
 /// compaction model calls tools instead of writing one.
-fn fallback_compaction_summary(messages: &[LanguageModelRequestMessage]) -> String {
-    // Skip the system prompt and the trailing compaction instruction.
-    let history = messages
-        .get(1..messages.len().saturating_sub(1))
-        .unwrap_or_default();
-    let transcript = history
-        .iter()
-        .map(|message| format!("{:?}: {}", message.role, message.string_contents()))
-        .collect::<Vec<_>>()
-        .join("\n\n");
+fn fallback_compaction_summary(messages: &[Arc<Message>]) -> String {
+    // Render history without the previous checkpoint's plan or the original build instructions.
+    let transcript = match latest_compaction_before(messages, messages.len()) {
+        Some((index, info)) => {
+            let start = index.saturating_sub(info.kept_messages());
+            format!(
+                "{}{}",
+                messages[index].to_markdown(),
+                recent_text(&messages[start..])
+            )
+        }
+        None => recent_text(messages),
+    };
     let start = transcript
         .char_indices()
         .rev()

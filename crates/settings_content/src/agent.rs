@@ -139,8 +139,7 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub code_mode: Option<bool>,
-    /// Enable low-cost code search. When unset, enable it if the selected model costs
-    /// at most $0.50 per million non-cached input tokens.
+    /// Enable low-cost code search. Defaults to off.
     pub fast_context_search: Option<bool>,
     /// Model for code search. When unset, use the lowest known input price
     /// across configured providers, which may differ from the main provider.

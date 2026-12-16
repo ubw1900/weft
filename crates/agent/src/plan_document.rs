@@ -33,6 +33,15 @@ pub struct PlanTodo {
     pub status: PlanTodoStatus,
 }
 
+impl PlanTodo {
+    pub(crate) fn is_unfinished(&self) -> bool {
+        matches!(
+            self.status,
+            PlanTodoStatus::Pending | PlanTodoStatus::InProgress
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanFrontmatter {
     #[serde(default)]

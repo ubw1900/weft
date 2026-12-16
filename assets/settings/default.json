@@ -1194,7 +1194,7 @@
     },
     // Allow the native Agent to call its tools from sandboxed JavaScript.
     "code_mode": false,
-    // null enables search when the selected model costs at most $0.50 per million input tokens.
+    // Low-cost code search is off unless explicitly enabled.
     "fast_context_search": null,
     // null selects the lowest known input price across configured providers.
     "fast_context_search_model": null,

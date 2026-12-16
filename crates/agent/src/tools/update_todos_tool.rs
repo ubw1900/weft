@@ -121,7 +121,7 @@ impl AgentTool for UpdateTodosTool {
         let error = |error: String| UpdateTodosToolOutput::Error { error };
         cx.spawn(async move |cx| {
             let input = input.recv().await.map_err(|e| error(e.to_string()))?;
-            let (fs, last_todos, plan_path) = self
+            let (fs, last_todos, build) = self
                 .thread
                 .read_with(cx, |thread, cx| {
                     let last_todos = thread
@@ -133,29 +133,35 @@ impl AgentTool for UpdateTodosTool {
                     (
                         thread.project().read(cx).fs().clone(),
                         last_todos,
-                        thread.building_plan_path(),
+                        thread
+                            .building_plan_path()
+                            .map(|(path, follow_up)| (path.to_owned(), follow_up)),
                     )
                 })
                 .map_err(|e| error(e.to_string()))?;
 
-            let plan = match &plan_path {
-                Some(path) => fs
-                    .load(path)
+            let plan = match build {
+                Some((path, follow_up)) => fs
+                    .load(&path)
                     .await
                     .ok()
-                    .and_then(|text| PlanDocument::parse(&text).ok()),
+                    .and_then(|text| PlanDocument::parse(&text).ok())
+                    .filter(|plan| {
+                        !follow_up || plan.frontmatter.todos.iter().any(PlanTodo::is_unfinished)
+                    })
+                    .map(|plan| (path, plan)),
                 None => None,
             };
             // While building a plan, its file (kept in sync below) holds the list.
             let base = match &plan {
-                Some(plan) => plan.frontmatter.todos.clone(),
+                Some((_, plan)) => plan.frontmatter.todos.clone(),
                 None => last_todos.unwrap_or_default(),
             };
             let todos = apply_updates(base, input.todos, input.merge);
 
             event_stream.update_plan_items(plan_items(&todos));
 
-            if let (Some(path), Some(mut plan)) = (plan_path, plan) {
+            if let Some((path, mut plan)) = plan {
                 plan.frontmatter.todos = todos.clone();
                 let text = plan.to_markdown().map_err(|e| error(e.to_string()))?;
                 fs.atomic_write(path, text)

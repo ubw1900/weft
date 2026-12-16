@@ -454,12 +454,7 @@ impl AgentSettings {
                 })
                 .map(|(_, model)| model)
         };
-        let enabled = self.fast_context_search.unwrap_or_else(|| {
-            model
-                .as_ref()
-                .and_then(FastContextSearch::input_price)
-                .is_some_and(|price| price <= 0.50)
-        });
+        let enabled = self.fast_context_search.unwrap_or(false);
         FastContextSearch { enabled, model }
     }
 
