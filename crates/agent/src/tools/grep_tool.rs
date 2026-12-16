@@ -33,55 +33,54 @@ use util::markdown::{MarkdownCodeBlock, MarkdownInlineCode};
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 
-/// Searches file contents in the project for a regex or literal text.
+/// Searches local file contents using regex or literal text.
 ///
-/// - Local file contents only, not paths. Respects `.gitignore`, includes hidden files, skips binary files and files over 64 MiB. Narrow with `path` or `glob`.
-/// - `pattern` selects matches; `rankBy` selects which to show. In `content` mode use `rankBy` even for exact symbols, one file or alternatives joined by `|`. Specify definitions, tests or examples when wanted.
-/// - Omit `rankBy` only for `files_with_matches` or exhaustive searches where one missed match matters (deletion/migration checks, bulk edits, all callers, impact audits). Use boundaries (`\b`) or qualifiers and follow every `nextOffset`.
-/// - With `rankBy`, up to 10 matching lines stay in search order with reading hints. Otherwise the first 20,000 matching lines compete across files for up to 10 chunks per page, grouped by file in order of first appearance. Low scores are dropped even on later pages; never infer completeness.
-/// - Results show a path and `N: text` per match. With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count. Use suggested bounds by default; narrow unrelated code or expand for specific missing control flow or dependencies.
-/// - `[already read]` matches source still in context from `read_file` or `low_cost_code_search`. Reuse it directly. `[unread: L131-159,L181-200]` lists only the missing lines; use `read_file` with `ranges: [[131,159],[181,200]]` if needed.
-/// - `N- text` marks surrounding lines, not matches. Use `read_file` for complete functions or control flow.
-/// - `content` is limited to 64 KiB including notices; `files_with_matches` allows 1,000,000 bytes before notices. Long content lines show at most 500 characters around the match (`rankBy` prefers a whole identifier), with omitted text marked; use read_file for complete lines.
-/// - DO NOT use HTML entities solely to escape characters in the tool parameters.
+/// - Respects `.gitignore`, includes hidden files, skips binary files and files over 64 MiB. Narrow with `path` or `glob`.
+/// - `pattern` selects matches; `rankBy` prioritizes relevant code. Use `rankBy` in `content` mode even for exact symbols or a single file.
+/// - With `rankBy`, 10 or fewer matching lines retain search order. Otherwise, each page shows up to 10 relevant code chunks across files, one representative match per chunk, grouped by file rather than strict rank order.
+/// - Ranking omits low-scoring chunks even on later pages. Omit `rankBy` for `files_with_matches` or exhaustive searches. When every match matters, follow every `nextOffset`.
+/// - `(L120-168)` suggests a `read_file` range. `+L130` or `+3 matches` indicates additional hits.
+/// - Reuse `[already read]` source. For `[unread: ...]`, read only the missing ranges needed.
+/// - DO NOT use HTML entities solely to escape characters in tool parameters.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GrepToolInput {
-    /// A regex (Rust `regex` syntax; lookaround and backreferences also work), or literal text when `literal` is true.
-    /// Do NOT put a path here; it is only matched against file contents.
+    /// Regex matching file contents, or literal text when `literal` is true.
+    /// Supports Rust regex syntax, lookaround and backreferences. Use `path` to restrict the search scope.
     pub pattern: String,
-    /// Describe the trigger, object, and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol in `pattern`.
-    /// Required by default in `content` mode unless every match is needed. Translate to English regardless of the conversation or pattern language; other languages are rejected.
+    /// A short English phrase describing the code to rank first, regardless of the conversation language.
+    /// Use distinctive terms likely to appear near the match, in its enclosing function or type, or in the file path.
+    /// Include relevant actions, objects, conditions or known identifiers. Avoid generic descriptions, exclusions and merely repeating `pattern`.
+    /// When relevant, prefer "definition of", "implementation of", "call to", "test" or "example".
+    /// Example for `cx.notify()`: "call to notify after batching streamed conversation events".
     #[serde(default)]
     pub rank_by: Option<String>,
-    /// A file or directory to search, starting with one of the project's root directory names (for example "backend/src"),
-    /// or an absolute path inside one of the project's root directories. For paths outside the project,
-    /// use an absolute or `~`-prefixed path. On Windows, Git Bash paths such as `/c/project` are also supported.
-    /// External searches follow `read_file` permissions.
-    /// When omitted, all project root directories are searched.
+    /// File or directory to search. Project-relative paths start with the root name.
+    /// Absolute and `~`-prefixed paths are supported, including Git Bash paths on Windows.
+    /// External paths follow `read_file` permissions. Defaults to all project roots.
     #[serde(default)]
     pub path: Option<String>,
-    /// Only search files whose path relative to its project root matches this glob, for example "*.rs" or "src/**/*.{ts,tsx}".
-    /// Prefix with `!` to exclude matching files instead.
+    /// Filter project-relative paths, e.g. "*.rs" or "src/**/*.{ts,tsx}".
+    /// Prefix with `!` to exclude matches.
     #[serde(default)]
     pub glob: Option<String>,
-    /// Treat `pattern` as literal text instead of a regex. Prefer this for exact identifiers.
+    /// Match literal text instead of regex. Prefer for exact identifiers.
     #[serde(default)]
     pub literal: bool,
-    /// Match case-insensitively. Defaults to false. When true, do not list case variants in `pattern`: `camera` already matches `Camera`.
+    /// Case-insensitive matching. Do not repeat case variants in `pattern`.
     #[serde(default)]
     pub ignore_case: bool,
-    /// `content` (default): file path followed by `N: text` for matching lines.
-    /// `files_with_matches`: `path:line` once per file, with the first matching line number (1-based) and no code.
+    /// `content` (default): matching lines with paths and line numbers.
+    /// `files_with_matches`: one `path:line` per file, without code.
     #[serde(default)]
     pub output_mode: GrepOutputMode,
-    /// Matching lines to skip in `content`, files in `files_with_matches`, or code chunks when `rankBy` ranks the results. Defaults to 0.
-    /// To continue, pass the returned `nextOffset`, which accounts for byte truncation, and keep the other parameters unchanged.
-    /// Unranked results are in root/path/line order. The order is stable while files and indexes are unchanged; restart at 0 after changes.
+    /// Number of matching lines, files or ranked chunks to skip. Defaults to 0.
+    /// Continue with the returned `nextOffset`, keeping other parameters unchanged.
+    /// Restart at 0 after files or indexes change.
     #[serde(default)]
     pub offset: usize,
-    /// Maximum matching lines in `content`, files in `files_with_matches`, or code chunks when `rankBy` ranks the results. Defaults to 100; must be greater than 0.
-    /// Ranked pages have at most 10 code chunks whatever the limit, so omit it when ranking. Byte limits may return fewer.
+    /// Maximum results to return. Defaults to 100; must be positive.
+    /// Omit when ranking.
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -1368,7 +1367,9 @@ fn render_results(
                 status.shown_entries, ranked_from.chunks, ranked_from.lines, ranked_from.files
             ));
             if ranked_from.limit_reached {
-                notices.push(format!("Only first {MAX_RANKED_LINES} matches ranked"));
+                notices.push(format!(
+                    "Only the first {MAX_RANKED_LINES} matches were ranked. Narrow `path`, `glob` or `pattern`; pagination cannot reach matches beyond this limit"
+                ));
             }
             if let Some(next_offset) = next_offset {
                 notices.push(format!("nextOffset={next_offset}"));
