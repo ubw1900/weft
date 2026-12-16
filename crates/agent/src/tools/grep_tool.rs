@@ -36,10 +36,9 @@ use util::rel_path::RelPath;
 /// Searches file contents in the project for a regex or literal text.
 ///
 /// - Local file contents only, not paths. Respects `.gitignore`, includes hidden files, skips binary files and files over 64 MiB. Narrow with `path` or `glob`.
-/// - `pattern` selects matches; `rankBy` selects which to show. In `content` mode use `rankBy` even for exact symbols, one file or alternatives joined by `|`. Specify definitions, tests or examples when wanted.
-/// - Omit `rankBy` only for non-content modes or exhaustive searches where one missed match matters (deletion/migration checks, bulk edits, all callers, impact audits). Use boundaries (`\b`) or qualifiers, `files_with_matches` if paths suffice, and follow every `nextOffset`.
+/// - For exhaustive searches (all callers, bulk edits, deletion or migration checks, impact audits), narrow the scope, use boundaries (`\b`) or qualifiers, omit `rankBy` and follow every `nextOffset`.
 /// - With `rankBy`, up to 10 matching lines stay in search order with reading hints. Otherwise the first 20,000 matching lines compete across files for up to 10 chunks per page, grouped by file in order of first appearance. Low scores are dropped even on later pages; never infer completeness.
-/// - Results show a path and `N: text` per match. With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count. Use suggested bounds by default; narrow unrelated code or expand for specific missing control flow or dependencies.
+/// - With `rankBy`, `(L120-168)` suggests `read_file` bounds from syntax. If absent, choose bounds from the hits. Ranked results show one representative per chunk; `+L130` or `+3 matches` identifies other hits by line or count.
 /// - `[already read]` matches source still in context from `read_file` or `low_cost_code_search`. Reuse it directly. `[unread: L131-159,L181-200]` lists only the missing lines; use `read_file` with `ranges: [[131,159],[181,200]]` if needed.
 /// - `N- text` marks surrounding lines, not matches. Use `read_file` for complete functions or control flow.
 /// - Content output is limited to 64 KiB including notices; other modes allow 1,000,000 bytes before notices. Long content lines show at most 500 characters around the match (`rankBy` prefers a whole identifier), with omitted text marked; use read_file for complete lines.
@@ -50,8 +49,8 @@ pub struct GrepToolInput {
     /// A regex (Rust `regex` syntax; lookaround and backreferences also work), or literal text when `literal` is true.
     /// Do NOT put a path here; it is only matched against file contents.
     pub pattern: String,
-    /// Describe the trigger, object, and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol in `pattern`.
-    /// Required by default in `content` mode unless every match is needed. Translate to English regardless of the conversation or pattern language; other languages are rejected.
+    /// Use for non-exhaustive `content` searches, even for exact symbols, alternatives or one file. Omit in other modes.
+    /// Describe the trigger, object and intended behavior in English (e.g., "restore windows when the application starts"), not just the symbol. Specify definitions, tests or examples when wanted. Other languages are rejected.
     #[serde(default)]
     pub rank_by: Option<String>,
     /// A file or directory to search, starting with one of the project's root directory names (for example "backend/src"),
@@ -71,9 +70,9 @@ pub struct GrepToolInput {
     /// Match case-insensitively. Defaults to false. When true, do not list case variants in `pattern`: `camera` already matches `Camera`.
     #[serde(default)]
     pub ignore_case: bool,
-    /// `content` (default): matching lines, to find code, inspect call sites, and locate relevant files.
-    /// `files_with_matches`: `path:line` once per file, with the 1-based first matching line and no code, to list every file that contains a symbol or text.
-    /// `count`: `path:count`, counting matching lines in each complete file, not individual occurrences. Use it to compare totals across files, only when you need the numbers.
+    /// `content` (default): file path followed by `N: text` for matching lines.
+    /// `files_with_matches`: `path:line` once per file, with the first matching line number (1-based) and no code.
+    /// `count`: `path:count` once per file, counting matching lines in the entire file, not individual occurrences.
     #[serde(default)]
     pub output_mode: GrepOutputMode,
     /// Matching lines to skip in content mode, files in other modes, or code chunks when `rankBy` ranks the results. Defaults to 0.
@@ -328,7 +327,7 @@ impl AgentTool for GrepTool {
                 return Err("`limit` must be greater than 0".to_string());
             }
             // The ranking model only understands English well.
-            if input.rank_by.as_deref().is_some_and(|query| {
+            if input.ranking_query().is_some_and(|query| {
                 query
                     .chars()
                     .any(|char| char.is_alphabetic() && !char.is_ascii())
