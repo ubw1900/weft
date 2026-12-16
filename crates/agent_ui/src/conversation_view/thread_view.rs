@@ -9054,7 +9054,7 @@ impl ThreadView {
                 ))
                 .tab_index(0)
                 .mt_px()
-                .mr_2()
+                .mr(px(12.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_context_usage(cx)))
                 .child(
