@@ -88,12 +88,12 @@ fn main() {
         if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
             let out_dir = std::env::var("OUT_DIR").unwrap();
             let out_dir: &std::path::Path = out_dir.as_ref();
-            // Cargo may put the package name and hash in separate directories under build/.
+            // Cargo uses either build/zed-<hash>/out or build/zed/<hash>/out.
             let target_dir = out_dir
                 .ancestors()
-                .find(|directory| directory.ends_with("build"))
-                .and_then(std::path::Path::parent)
-                .expect("Failed to locate the Cargo profile directory above build/");
+                .find(|path| path.ends_with("build"))
+                .and_then(|path| path.parent())
+                .expect("Failed to find the Cargo profile directory from OUT_DIR");
 
             let conpty_dll_target = target_dir.join("conpty.dll");
             let open_console_target = target_dir.join("OpenConsole.exe");
