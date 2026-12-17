@@ -3,7 +3,7 @@ use std::{
     cmp::{self},
     ops::{Not as _, Range},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -723,20 +723,21 @@ impl KeymapEditor {
         cx: &mut AsyncApp,
     ) -> anyhow::Result<()> {
         let action_query = command_palette::normalize_action_query(&action_query);
-        let (string_match_candidates, keybind_count) = this.read_with(cx, |this, _| {
-            (this.string_match_candidates.clone(), this.keybindings.len())
-        })?;
+        let string_match_candidates =
+            this.read_with(cx, |this, _| this.string_match_candidates.clone())?;
         let executor = cx.background_executor().clone();
         let mut matches = fuzzy::match_strings(
             &string_match_candidates,
             &action_query,
             true,
             true,
-            keybind_count,
+            string_match_candidates.len(),
             &Default::default(),
             executor,
         )
         .await;
+        let mut matched_bindings = HashSet::default();
+        matches.retain(|candidate| matched_bindings.insert(candidate.candidate_id));
         this.update(cx, |this, cx| {
             matches.retain(|candidate| {
                 this.source_filters
@@ -884,8 +885,7 @@ impl KeymapEditor {
             );
 
             let index = processed_bindings.len();
-            let string_match_candidate =
-                StringMatchCandidate::new(index, &action_information.humanized_name);
+            action_information.add_candidates(index, &mut string_match_candidates);
             processed_bindings.push(ProcessedBinding::new_mapped(
                 keystroke_text,
                 binding,
@@ -895,7 +895,6 @@ impl KeymapEditor {
                 is_unbound_by_unbind,
                 action_information,
             ));
-            string_match_candidates.push(string_match_candidate);
         }
 
         for action_name in unmapped_action_names.into_iter() {
@@ -907,11 +906,8 @@ impl KeymapEditor {
                 action_documentation,
                 humanized_action_names,
             );
-            let string_match_candidate =
-                StringMatchCandidate::new(index, &action_information.humanized_name);
-
+            action_information.add_candidates(index, &mut string_match_candidates);
             processed_bindings.push(ProcessedBinding::Unmapped(action_information));
-            string_match_candidates.push(string_match_candidate);
         }
         (
             processed_bindings,
@@ -942,14 +938,14 @@ impl KeymapEditor {
                 this.actions_with_schemas = actions_with_schemas;
                 this.string_match_candidates = Arc::new(string_match_candidates);
                 this.matches = this
-                    .string_match_candidates
+                    .keybindings
                     .iter()
                     .enumerate()
-                    .map(|(ix, candidate)| StringMatch {
+                    .map(|(ix, binding)| StringMatch {
                         candidate_id: ix,
                         score: 0.0,
                         positions: vec![],
-                        string: candidate.string.clone(),
+                        string: binding.action().humanized_name.to_string(),
                     })
                     .collect();
                 (
@@ -1745,10 +1741,19 @@ impl KeybindInformation {
     }
 }
 
+type ActionTranslations = HashMap<String, (String, Option<String>)>;
+
+static ACTION_TRANSLATIONS: LazyLock<ActionTranslations> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("action_translations.json"))
+        .log_err()
+        .unwrap_or_default()
+});
+
 #[derive(Clone)]
 struct ActionInformation {
     name: &'static str,
     humanized_name: SharedString,
+    localized_name: Option<&'static str>,
     arguments: Option<SyntaxHighlightedText>,
     documentation: Option<&'static str>,
     has_schema: bool,
@@ -1762,12 +1767,29 @@ impl ActionInformation {
         action_documentation: &HashMap<&'static str, &'static str>,
         action_name_cache: &HumanizedActionNameCache,
     ) -> Self {
+        let translation = ACTION_TRANSLATIONS.get(action_name);
         Self {
             humanized_name: action_name_cache.get(action_name),
+            localized_name: translation.map(|(name, _)| name.as_str()),
             has_schema: actions_with_schemas.contains(action_name),
             arguments: action_arguments,
-            documentation: action_documentation.get(action_name).copied(),
+            documentation: translation
+                .and_then(|(_, description)| description.as_deref())
+                .or_else(|| action_documentation.get(action_name).copied()),
             name: action_name,
+        }
+    }
+
+    fn display_name(&self) -> SharedString {
+        self.localized_name
+            .map(SharedString::new_static)
+            .unwrap_or_else(|| self.humanized_name.clone())
+    }
+
+    fn add_candidates(&self, index: usize, candidates: &mut Vec<StringMatchCandidate>) {
+        candidates.push(StringMatchCandidate::new(index, &self.humanized_name));
+        if let Some(name) = self.localized_name {
+            candidates.push(StringMatchCandidate::new(index, name));
         }
     }
 }
@@ -2126,8 +2148,7 @@ impl Render for KeymapEditor {
                                             if action_name != gpui::NoAction.name() {
                                                 binding
                                                     .action()
-                                                    .humanized_name
-                                                    .clone()
+                                                    .display_name()
                                                     .into_any_element()
                                             } else {
                                                 const NULL: SharedString =
@@ -2297,7 +2318,7 @@ impl Render for KeymapEditor {
                                                             log::error!("Unexpected override from the {} keymap", conflict.override_source.name());
                                                             None
                                                         }
-                                                    }.map(|source| format!("此键位绑定被来自 {} 的 '{}' 绑定覆盖。", binding.action().humanized_name, source))
+                                                    }.map(|source| format!("此键位绑定被来自 {} 的 '{}' 绑定覆盖。", source, binding.action().display_name()))
                                                 }).unwrap_or_else(|| "此绑定已被覆盖。".to_string());
 
                                                 row.tooltip(Tooltip::text(context))
@@ -2781,7 +2802,7 @@ impl KeybindingEditorModal {
                 .read(cx)
                 .keybindings
                 .get(first_conflict_index)
-                .map(|keybind| keybind.action().name);
+                .map(|keybind| keybind.action().display_name());
 
             let warning_message = match conflicting_action_name {
                 Some(name) => {
@@ -2820,9 +2841,6 @@ impl KeybindingEditorModal {
             .get_selected_action_name(cx)
             .map_err(InputError::error)?;
 
-        let humanized_action_name: SharedString =
-            command_palette::humanize_action_name(action_name).into();
-
         let action_information = ActionInformation::new(
             action_name,
             None,
@@ -2831,6 +2849,7 @@ impl KeybindingEditorModal {
             &self.keymap_editor.read(cx).humanized_action_names,
         );
 
+        let saved_action_name = action_information.display_name();
         let keybind_for_save = if create {
             ProcessedBinding::Unmapped(action_information)
         } else {
@@ -2859,7 +2878,7 @@ impl KeybindingEditorModal {
                                 fallback: keymap.table_interaction_state.read(cx).scroll_offset(),
                             });
                             let status_toast = StatusToast::new(
-                                format!("已保存对 {} 操作的编辑。", humanized_action_name),
+                                format!("已保存对 {} 操作的编辑。", saved_action_name),
                                 cx,
                                 move |this, _cx| {
                                     this.icon(
@@ -3055,7 +3074,7 @@ impl Render for KeybindingEditorModal {
                                 .border_color(theme.border_variant)
                                 .when(!self.creating, |this| {
                                     this.child(Label::new(
-                                        self.editing_keybind.action().humanized_name.clone(),
+                                        self.editing_keybind.action().display_name(),
                                     ))
                                     .when_some(
                                         self.editing_keybind.action().documentation,
