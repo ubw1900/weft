@@ -206,6 +206,16 @@ impl AntigravityModelCatalog {
         self.load_models(project, Task::ready(Ok(connection)), Some(method), cx);
     }
 
+    pub fn stop_waiting_for_login(&mut self, cx: &mut Context<Self>) {
+        if !self.signing_in {
+            return;
+        }
+        self.probe = None;
+        self.signing_in = false;
+        self.login_requests = None;
+        cx.notify();
+    }
+
     fn pending_login_request(
         &self,
         cx: &App,

@@ -169,7 +169,20 @@ fn render_antigravity_model_group(
                 .child(Label::new("ACP").size(LabelSize::Small).color(Color::Muted)),
         )
         .child(
-            h_flex().ml_auto().gap_1().child(
+            h_flex().ml_auto().gap_1()
+            .when(signing_in && !has_login_url, |actions| {
+                let catalog = catalog.clone();
+                actions.child(
+                    Button::new("stop-waiting-for-antigravity-login", "停止等待")
+                        .style(ButtonStyle::Subtle)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .on_click(move |_, _, cx| {
+                            catalog.update(cx, |catalog, cx| catalog.stop_waiting_for_login(cx));
+                        }),
+                )
+            })
+            .child(
                 Button::new(
                     "refresh-antigravity-models",
                     if probing && !signing_in { "正在探测…" } else { "刷新模型" },

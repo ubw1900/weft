@@ -8207,7 +8207,7 @@ pub(crate) fn ai_settings_data(cx: &App) -> Vec<SettingsPage> {
         [
             SettingsPageItem::SectionHeader("网络搜索"),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Tavily API Key",
+                title: "Tavily API Key（强烈推荐）",
                 description: "设置后,网络搜索优先使用 Tavily,有结果时不再查询免费搜索源;网页抓取优先使用 Tavily Extract 返回 Markdown。Tavily 请求失败或没有有效内容时,分别回退到免费搜索源或直接抓取网页。搜索和提取共用每月 1,000 credits 免费额度。留空则不使用 Tavily。",
                 field: Box::new(SettingField {
                     json_path: Some("agent.tavily_api_key"),
