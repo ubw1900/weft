@@ -20,6 +20,9 @@ if /i "%~1"=="debug" (
   set "PROFILE_FLAG="
   set "PROFILE_DIR=debug"
   set "CONFIG_FLAG="
+  set "CARGO_INCREMENTAL=0"
+  set "CARGO_PROFILE_DEV_INCREMENTAL=false"
+  set "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
 ) else if /i "%~1"=="installer" (
   set "BUILD_INSTALLER=1"
 ) else if not "%~1"=="" if /i not "%~1"=="release" (
@@ -31,6 +34,7 @@ if not "%~2"=="" (
   exit /b 1
 )
 if /i "%PROFILE_DIR%"=="release" set "CARGO_PROFILE_RELEASE_PANIC=abort"
+if /i "%PROFILE_DIR%"=="release" set "CARGO_PROFILE_RELEASE_DEBUG=0"
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
   set "BUILD_ARCH=arm64"
   set "RUST_ARCH=aarch64"
