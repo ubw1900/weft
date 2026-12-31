@@ -1,0 +1,12 @@
+Weft is an independent distribution based on Zed.
+
+The source and build scripts corresponding to an official installer are
+available under Source code on its release page. Use the tag matching the
+installed version (vX.Y.Z):
+https://github.com/ubw1900/weft/releases
+https://github.com/ubw1900/weft
+
+The installer includes Microsoft Windows Console ConPTY components from
+Windows Terminal. See licenses.md for the Windows Terminal MIT notice.
+https://github.com/microsoft/terminal/releases/tag/v1.25.3131.0
+https://github.com/microsoft/terminal

@@ -1,0 +1,42 @@
+# Zed port of microsoft/tgrep `tgrep-core` 1.2.7 (MIT, see LICENSE-MIT).
+# The shared repository daemon is not ported, so this crate does not depend
+# on rusqlite and does not conflict with Zed's libsqlite3-sys.
+[package]
+name = "tgrep_core"
+version = "1.2.7"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Trigram index for tgrep-based code search (ported from microsoft/tgrep)"
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[features]
+# Upstream test-only hooks; kept so the ported `cfg` attributes stay valid.
+managed-test-hooks = []
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+encoding_rs.workspace = true
+fs2.workspace = true
+globset.workspace = true
+ignore = { package = "tgrep_ignore", path = "../tgrep_ignore" }
+log.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+regex = { workspace = true, features = ["unicode"] }
+regex-syntax.workspace = true
+same-file.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }

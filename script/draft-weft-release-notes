@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+
+const { execFileSync } = require("node:child_process");
+const { releaseNotesSection, releaseNotesEntries } = require("./lib/release-notes");
+
+const { COMMIT, GH_REPO, GITHUB_SERVER_URL, TAG } = process.env;
+const repository = `${GITHUB_SERVER_URL}/${GH_REPO}`;
+const previous = process.argv[2];
+// Only the merge commit describes which upstream changes actually shipped in Weft.
+const range = previous ? [`refs/tags/${previous}..${COMMIT}`] : ["-n", "20", COMMIT];
+const history = execFileSync("git", ["log", "--first-parent", "-z", "--format=%H%n%B", ...range, "--"], {
+  encoding: "utf8",
+  maxBuffer: 16 * 1024 * 1024,
+});
+
+const sections = {
+  added: { title: "新增功能", items: new Map() },
+  improved: { title: "改进优化", items: new Map() },
+  fixed: { title: "问题修复", items: new Map() },
+  other: { title: "其他变化", items: new Map() },
+};
+
+for (const commit of history.split("\0")) {
+  if (!commit) continue;
+  const [hash, subject] = commit.split("\n", 2);
+  const pr = subject.match(/\(#(\d+)\)$/)?.[1] ?? subject.match(/^Merge pull request #(\d+)\b/)?.[1];
+  const source = pr ? `[#${pr}](${repository}/pull/${pr})` : `[${hash.slice(0, 7)}](${repository}/commit/${hash})`;
+
+  for (const entry of releaseNotesEntries(releaseNotesSection(commit))) {
+    const text = entry.slice(2).trim();
+    if (!text || /^(?:N\/A\b|\[GPUI\]|Added\/Fixed\/Improved\b)/i.test(text)) continue;
+    if (text.includes("<public_issue_number_if_exists>")) continue;
+
+    const category = text.match(/^(Added|Improved|Fixed)\s+/i);
+    const section = category ? sections[category[1].toLowerCase()] : sections.other;
+    const description = text.slice(category?.[0].length ?? 0);
+    if (!section.items.has(description)) section.items.set(description, source);
+  }
+}
+
+const notes = [];
+for (const { title, items } of Object.values(sections)) {
+  if (!items.size) continue;
+  const lines = Array.from(items, ([description, source]) => `- ${description}（${source}）`);
+  notes.push(`### ${title}\n\n${lines.join("\n")}`);
+}
+if (!notes.length) notes.push("本次未记录面向用户的变更。");
+notes.push(
+  previous
+    ? `[完整变更：${previous} → ${TAG}](${repository}/compare/${previous}...${TAG})`
+    : `[查看提交记录](${repository}/commits/${TAG})`,
+);
+console.log(notes.join("\n\n"));

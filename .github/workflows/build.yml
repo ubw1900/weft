@@ -1,0 +1,295 @@
+name: Build Weft
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      windows_x64:
+        description: Windows x64
+        type: boolean
+        default: false
+      windows_arm64:
+        description: Windows ARM64
+        type: boolean
+        default: false
+      macos_x64:
+        description: macOS Intel
+        type: boolean
+        default: false
+      macos_arm64:
+        description: macOS ARM64
+        type: boolean
+        default: false
+      linux_x64:
+        description: Linux x64
+        type: boolean
+        default: false
+      linux_arm64:
+        description: Linux ARM64
+        type: boolean
+        default: false
+      publish:
+        description: Publish to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'ubw1900/weft' && !github.event.deleted)
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.prepare.outputs.matrix }}
+      macos_matrix: ${{ steps.prepare.outputs.macos_matrix }}
+      all_assets: ${{ steps.prepare.outputs.all_assets }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      commit: ${{ steps.prepare.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: prepare
+        name: Select platforms and verify release version
+        shell: python
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          import json, os, re, subprocess, tomllib
+          from pathlib import Path
+
+          inputs = json.loads(os.environ['INPUTS'])
+          tag_push = os.environ['GITHUB_EVENT_NAME'] == 'push'
+          platforms = {
+              'windows_x64': ('windows-2022', 'x86_64', 'exe'),
+              'windows_arm64': ('windows-11-arm', 'aarch64', 'exe'),
+              'macos_x64': ('macos-26-intel', 'x86_64', 'dmg'),
+              'macos_arm64': ('macos-26', 'aarch64', 'dmg'),
+              'linux_x64': ('ubuntu-24.04', 'x86_64', 'tar.gz'),
+              'linux_arm64': ('ubuntu-24.04-arm', 'aarch64', 'tar.gz'),
+          }
+          matrix = []
+          all_assets = []
+          macos_matrix = []
+          for platform, (runner, arch, extension) in platforms.items():
+              asset = f'Weft-{arch}.{extension}'
+              all_assets.append(asset)
+              if tag_push or inputs.get(platform):
+                  row = dict(platform=platform, runner=runner, arch=arch, asset=asset)
+                  matrix.append(row)
+                  if platform.startswith('macos_'):
+                      macos_matrix.append(row)
+          if not matrix:
+              raise SystemExit('Select at least one platform to build')
+
+          tag = ''
+          if tag_push or inputs.get('publish'):
+              if os.environ['GITHUB_REPOSITORY'] != 'ubw1900/weft':
+                  raise SystemExit('Releases can only be published from ubw1900/weft')
+              crate = Path('crates/zed')
+              version = tomllib.loads((crate / 'Cargo.toml').read_text())['package']['version']
+              packages = tomllib.loads(Path('Cargo.lock').read_text())['package']
+              if not any(p['name'] == 'zed' and p['version'] == version and 'source' not in p for p in packages):
+                  raise SystemExit('Update the zed package version in Cargo.lock before publishing')
+              if (crate / 'RELEASE_CHANNEL').read_text().strip() != 'stable':
+                  raise SystemExit('Only stable builds can be published')
+              if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+                  raise SystemExit('Expected a stable X.Y.Z version in crates/zed/Cargo.toml')
+              tag = f'v{version}'
+              if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != tag:
+                  raise SystemExit(f'Expected tag {tag} matching crates/zed/Cargo.toml')
+
+          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'matrix={json.dumps(matrix)}', file=output)
+              print(f'macos_matrix={json.dumps(macos_matrix)}', file=output)
+              print(f'all_assets={json.dumps(all_assets)}', file=output)
+              print(f'tag={tag}', file=output)
+              print(f'commit={commit}', file=output)
+
+  build:
+    needs: prepare
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      WEFT_ARCH: ${{ matrix.arch }}
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.prepare.outputs.tag && 'thin' || 'false' }}
+      CARGO_PROFILE_RELEASE_PANIC: ${{ needs.prepare.outputs.tag && 'abort' || 'unwind' }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Prepare Windows build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = 'x86.x64'
+          if ($env:RUNNER_ARCH -eq 'ARM64') {
+            $arch = 'ARM64'
+            rustup set default-host aarch64-pc-windows-msvc
+            if ((rustc -vV) -notcontains 'host: aarch64-pc-windows-msvc') { throw 'Native ARM64 Rust required' }
+          }
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $tools = "Microsoft.VisualStudio.Component.VC.Tools.$arch"
+          $spectre = "Microsoft.VisualStudio.Component.VC.Runtimes.$arch.Spectre"
+          $vs = & "$installer\vswhere.exe" -latest -products * -requires $tools -property installationPath
+          if (!$vs) { throw "Visual Studio $arch tools not found" }
+          if (!(& "$installer\vswhere.exe" -latest -products * -requires $tools $spectre -property installationPath)) {
+            $setup = Start-Process "$installer\setup.exe" -Wait -PassThru -ArgumentList "modify --installPath `"$vs`" --add $spectre --quiet --norestart"
+            if ($setup.ExitCode -notin 0, 3010) { throw "Visual Studio setup failed: $($setup.ExitCode)" }
+          }
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y }
+      - name: Check Rust toolchain
+        run: rustc -vV
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.platform }}-${{ hashFiles('.cargo/bundle-config.toml') }}
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.21.0
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        env: &sccache-env
+          RUSTC_WORKSPACE_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'on'
+        shell: cmd
+        run: call build.bat installer
+      - name: Build macOS bundle
+        if: runner.os == 'macOS'
+        env:
+          RUSTC_WORKSPACE_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: 'on'
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          xcrun metal -v || xcodebuild -downloadComponent MetalToolchain
+          if [[ -n "$RELEASE_TAG" ]]; then
+            script/bundle-mac -b "$WEFT_ARCH-apple-darwin"
+          else
+            script/bundle-mac "$WEFT_ARCH-apple-darwin"
+            mv "target/$WEFT_ARCH-apple-darwin/release/Weft-$WEFT_ARCH.dmg" target/
+          fi
+      - name: Build Linux archive
+        if: runner.os == 'Linux'
+        env: *sccache-env
+        run: |
+          script/linux
+          mkdir -p target/release
+          script/bundle-linux --skip-sentry
+          mv "target/release/weft-linux-$WEFT_ARCH.tar.gz" "target/Weft-$WEFT_ARCH.tar.gz"
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS' && needs.prepare.outputs.tag != ''
+        with:
+          name: unsigned-${{ matrix.platform }}
+          path: target/unsigned-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: runner.os != 'macOS' || needs.prepare.outputs.tag == ''
+        with:
+          name: Weft-${{ matrix.platform }}
+          path: target/${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  sign-macos:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.tag != '' && needs.prepare.outputs.macos_matrix != '[]'
+    name: Sign ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.macos_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    # Configure required reviewers and deployment branch/tag restrictions before use.
+    # Move the six macOS signing secrets from repository secrets to this environment.
+    environment: macos-signing
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-${{ matrix.platform }}
+          path: target
+      - name: Unpack macOS bundle
+        env:
+          WEFT_ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p target/mac-signing
+          tar -xf "target/unsigned-$WEFT_ARCH.tar" -C target/mac-signing
+      - name: Sign and notarize macOS disk image
+        env:
+          WEFT_ARCH: ${{ matrix.arch }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARIZATION_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY }}
+          APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+          APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+        run: |
+          apps=(target/mac-signing/app/*.app)
+          if [[ ${#apps[@]} != 1 || ! -d "${apps[0]}" ]]; then
+            echo 'Expected exactly one application bundle' >&2
+            exit 1
+          fi
+          bash script/sign-mac "${apps[0]}" "$WEFT_ARCH-apple-darwin" release stable false false target/mac-signing/remote-server
+          mv "target/$WEFT_ARCH-apple-darwin/release/Weft-$WEFT_ARCH.dmg" target/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weft-${{ matrix.platform }}
+          path: target/${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: [prepare, build, sign-macos]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
+      (needs.sign-macos.result == 'success' || needs.prepare.outputs.macos_matrix == '[]') &&
+      needs.prepare.outputs.tag != '' && github.repository == 'ubw1900/weft'
+    runs-on: ubuntu-24.04
+    # Configure required reviewers and deployment branch/tag restrictions before use.
+    environment: release
+    concurrency: weft-releases
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: |
+            script/publish-weft.py
+            script/draft-weft-release-notes
+            script/lib/release-notes.js
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Weft-*
+          merge-multiple: true
+          path: installers
+      - name: Publish selected installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          MATRIX: ${{ needs.prepare.outputs.matrix }}
+          ALL_ASSETS: ${{ needs.prepare.outputs.all_assets }}
+        run: python3 -I script/publish-weft.py

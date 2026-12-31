@@ -1,0 +1,13 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出 Weft 的功能或改进建议。请先搜索已有讨论和 Issue，避免重复。
+        讨论是公开的，请勿提交敏感日志、密钥、令牌、个人信息或私有代码。
+  - type: textarea
+    id: main
+    attributes:
+      label: 建议内容
+      description: 请描述使用场景、遇到的问题、期望的改进和可能的替代方案。
+    validations:
+      required: true

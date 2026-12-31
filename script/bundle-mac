@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+source script/lib/blob-store.sh
+
+build_flag="--release"
+zed_features=""
+remote_server_features=""
+target_dir="release"
+open_result=false
+local_install=false
+build_only=false
+
+signing_identity="${MACOS_SIGNING_IDENTITY:-}"
+certificate="${MACOS_CERTIFICATE:-}"
+certificate_password="${MACOS_CERTIFICATE_PASSWORD:-}"
+notarization_key="${APPLE_NOTARIZATION_KEY:-}"
+notarization_key_id="${APPLE_NOTARIZATION_KEY_ID:-}"
+notarization_issuer_id="${APPLE_NOTARIZATION_ISSUER_ID:-}"
+signing_key="${MACOS_SIGNING_KEY:-}"
+export -n signing_identity certificate certificate_password notarization_key notarization_key_id notarization_issuer_id signing_key
+unset MACOS_SIGNING_IDENTITY MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD
+unset APPLE_NOTARIZATION_KEY APPLE_NOTARIZATION_KEY_ID APPLE_NOTARIZATION_ISSUER_ID MACOS_SIGNING_KEY
+
+# Function for displaying help info
+help_info() {
+  echo "
+Usage: ${0##*/} [options] [architecture=host]
+Build the application bundle for macOS.
+
+Options:
+  -b    Build an unsigned archive for a separate signing step (release only).
+  -d    Compile in debug mode
+  -o    Open dir with the resulting DMG or launch the app itself in local mode.
+  -i    Install the resulting DMG into /Applications.
+  -h    Display this help and exit.
+  "
+}
+
+while getopts 'bdloih' flag
+do
+    case "${flag}" in
+        b) build_only=true;;
+        o) open_result=true;;
+        d)
+            export CARGO_INCREMENTAL=true
+            build_flag="";
+            zed_features="--features util/debug-embed"
+            remote_server_features="--features debug-embed"
+            target_dir="debug"
+            ;;
+        i) local_install=true;;
+        h)
+           help_info
+           exit 0
+           ;;
+    esac
+done
+
+shift $((OPTIND-1))
+
+if [[ "$build_only" = true && ( "$target_dir" != release || "$local_install" = true || "$open_result" = true ) ]]; then
+    echo '-b only supports release builds without -i or -o' >&2
+    exit 1
+fi
+if [[ -n "$signing_identity$certificate$certificate_password$notarization_key$notarization_key_id$notarization_issuer_id" ]]; then
+    : "${signing_identity:?Missing MACOS_SIGNING_IDENTITY}" "${certificate:?Missing MACOS_CERTIFICATE}" "${certificate_password:?Missing MACOS_CERTIFICATE_PASSWORD}"
+    : "${notarization_key:?Missing APPLE_NOTARIZATION_KEY}" "${notarization_key_id:?Missing APPLE_NOTARIZATION_KEY_ID}" "${notarization_issuer_id:?Missing APPLE_NOTARIZATION_ISSUER_ID}"
+fi
+
+if [[ -z "${SDKROOT+x}" ]]; then
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+fi
+if [[ "$SDKROOT" != /* || ! -f "$SDKROOT/SDKSettings.plist" ]] ||
+    ! sdk_name=$(/usr/libexec/PlistBuddy -c 'Print :CanonicalName' "$SDKROOT/SDKSettings.plist" 2>/dev/null) ||
+    ! sdk_version=$(/usr/libexec/PlistBuddy -c 'Print :Version' "$SDKROOT/SDKSettings.plist" 2>/dev/null) ||
+    [[ ! "$sdk_name" =~ ^macosx[0-9]+(\.[0-9]+){0,2}$ ||
+       ! "$sdk_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] ||
+    (( 10#${sdk_version%%.*} < 26 )); then
+    echo "macOS SDK 26 or newer is required; set SDKROOT to a valid macOS SDK directory (selected: $SDKROOT)." >&2
+    exit 1
+fi
+export SDKROOT
+export MACOSX_DEPLOYMENT_TARGET=12.0
+echo "Using macOS SDK $sdk_version at $SDKROOT (deployment target 12.0)"
+
+# Get release channel
+pushd crates/zed
+channel=$(<RELEASE_CHANNEL)
+export ZED_RELEASE_CHANNEL="${channel}"
+popd
+
+export ZED_BUNDLE=true
+export CARGO_BUNDLE_SKIP_BUILD=true
+
+cargo_bundle_version=$(cargo -q bundle --help 2>&1 | head -n 1 || echo "")
+if [ "$cargo_bundle_version" != "cargo-bundle v0.6.1-zed" ]; then
+    cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
+fi
+
+# Deal with versions of macOS that don't include libstdc++ headers
+export CXXFLAGS="-stdlib=libc++"
+
+version_info=$(rustc --version --verbose)
+host_line=$(echo "$version_info" | grep host)
+target_triple=${host_line#*: }
+if [[ $# -gt 0 && -n "$1" ]]; then
+    target_triple="$1"
+fi
+arch_suffix=""
+
+if [[ "$target_triple" = "x86_64-apple-darwin" ]]; then
+    arch_suffix="x86_64"
+elif [[ "$target_triple" = "aarch64-apple-darwin" ]]; then
+    arch_suffix="aarch64"
+else
+    echo "Unsupported architecture $target_triple"
+    exit 1
+fi
+
+# Generate the licenses first, so they can be baked into the binaries
+script/generate-licenses
+
+rustup target add $target_triple
+
+echo "Compiling zed binaries"
+if [[ "$target_dir" = "release" ]]; then
+    cargo --config .cargo/bundle-config.toml rustc ${build_flag} ${zed_features} --package zed --bin weft --target $target_triple -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
+    cargo --config .cargo/bundle-config.toml build ${build_flag} --package cli --target $target_triple
+else
+    cargo --config .cargo/bundle-config.toml build ${build_flag} ${zed_features} --package zed --package cli --target $target_triple
+fi
+# Build remote_server in separate invocation to prevent feature unification from other crates
+# from influencing dynamic libraries required by it.
+cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+
+echo "Creating application bundle"
+pushd crates/zed
+cp Cargo.toml Cargo.toml.backup
+sed \
+    -i.backup \
+    "s/package.metadata.bundle-${channel}/package.metadata.bundle/" \
+    Cargo.toml
+
+app_path=$(cargo bundle ${build_flag} --target $target_triple --select-workspace-root | xargs)
+
+mv Cargo.toml.backup Cargo.toml
+popd
+echo "Bundled ${app_path}"
+
+# DocumentTypes.plist references CFBundleTypeIconFile "Document", so the bundle must contain Document.icns.
+# We use the app icon as a placeholder document icon for now.
+document_icon_source="crates/zed/resources/Document.icns"
+document_icon_target="${app_path}/Contents/Resources/Document.icns"
+if [[ -f "${document_icon_source}" ]]; then
+    mkdir -p "$(dirname "${document_icon_target}")"
+    cp "${document_icon_source}" "${document_icon_target}"
+else
+    echo "cargo::warning=Missing ${document_icon_source}; macOS document icons may not appear in Finder."
+fi
+
+GIT_VERSION="v2.56.1"
+GIT_VERSION_SHA="238326e"
+GIT_ARM64_SHA256="a882ec6882416b57d212a22bac845ae27944f96cf73453a864f6a12c17863a79"
+GIT_X64_SHA256="3fdb0c2f102fe0273d64b5d5fb77315c19f2b4648a154593723cb9ed98f2bc7d"
+
+function download_and_unpack() {
+    local url=$1
+    local expected_sha256=$2
+    local path_to_unpack=$3
+    local target_path=$4
+
+    temp_dir=$(mktemp -d)
+
+    if ! command -v curl &> /dev/null; then
+        echo "curl is not installed. Please install curl to continue."
+        exit 1
+    fi
+
+    local archive="$temp_dir/archive.tar.gz"
+    curl --silent --fail --location --output "$archive" "$url"
+
+    local actual_sha256
+    actual_sha256=$(shasum --algorithm 256 "$archive" | cut -d ' ' -f 1)
+    if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+        echo "SHA-256 mismatch for $url: expected $expected_sha256, got $actual_sha256"
+        rm -rf "$temp_dir"
+        exit 1
+    fi
+
+    tar -xvz -C "$temp_dir" -f "$archive" $path_to_unpack
+
+    mv "$temp_dir/$path_to_unpack" "$target_path"
+
+    rm -rf "$temp_dir"
+}
+
+function download_git() {
+    local architecture=$1
+    local target_binary=$2
+
+    tmp_dir=$(mktemp -d)
+    pushd "$tmp_dir"
+
+    case "$architecture" in
+        aarch64-apple-darwin)
+            download_and_unpack "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-arm64.tar.gz" "$GIT_ARM64_SHA256" bin/git ./git
+            ;;
+        x86_64-apple-darwin)
+            download_and_unpack "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-x64.tar.gz" "$GIT_X64_SHA256" bin/git ./git
+            ;;
+        *)
+            echo "Unsupported architecture: $architecture"
+            exit 1
+            ;;
+    esac
+
+    popd
+
+    mv "${tmp_dir}/git" "${target_binary}"
+    rm -rf "$tmp_dir"
+}
+
+debug_symbols_extracted=false
+function extract_debug_symbols() {
+    if [ "$debug_symbols_extracted" = true ]; then
+        return
+    fi
+    debug_symbols_extracted=true
+    if ! dsymutil --flat "target/${target_triple}/${target_dir}/weft" 2> target/dsymutil.log; then
+        echo "dsymutil failed"
+        cat target/dsymutil.log
+        exit 1
+    fi
+    if ! dsymutil --flat "target/${target_triple}/${target_dir}/remote-server" 2> target/dsymutil.log; then
+        echo "dsymutil failed"
+        cat target/dsymutil.log
+        exit 1
+    fi
+}
+
+function upload_debug_symbols() {
+    if [ "$local_install" = true ]; then
+        echo "local install; skipping sentry upload."
+    elif [[ -n "${SENTRY_AUTH_TOKEN:-}" ]]; then
+        echo "Uploading zed debug symbols to sentry..."
+        extract_debug_symbols
+        # Try uploading up to 3 times
+        for attempt in 1 2 3; do
+            echo "Sentry upload attempt $attempt..."
+            if sentry-cli debug-files upload --include-sources --wait -p zed -o zed-dev \
+                "target/${target_triple}/${target_dir}/weft.dwarf" \
+                "target/${target_triple}/${target_dir}/remote-server.dwarf"; then
+                break
+            else
+                echo "Sentry upload failed on attempt $attempt"
+                if [ $attempt -eq 3 ]; then
+                    echo "All sentry upload attempts failed"
+                    exit 1
+                fi
+            fi
+        done
+    else
+        echo "missing SENTRY_AUTH_TOKEN. skipping sentry upload."
+    fi
+}
+
+upload_debug_symbols
+
+# Sentry receives the extracted weft.dwarf, not the binary, so debug symbols
+# must be extracted before the binaries are stripped below. The .dwarf files
+# also keep symbols recoverable when the sentry upload is skipped.
+if [[ "$target_dir" == "release" && "$local_install" != true ]]; then
+    extract_debug_symbols
+    strip -x "target/${target_triple}/${target_dir}/weft"
+    strip -x "target/${target_triple}/${target_dir}/cli"
+    strip -x "target/${target_triple}/${target_dir}/remote-server"
+fi
+
+cp "target/${target_triple}/${target_dir}/weft" "${app_path}/Contents/MacOS/weft"
+cp "target/${target_triple}/${target_dir}/cli" "${app_path}/Contents/MacOS/cli"
+rm -rf "${app_path}/Contents/Frameworks"
+mkdir -p "${app_path}/Contents/Frameworks"
+download_git "${target_triple}" "${app_path}/Contents/MacOS/git"
+
+remote_server="target/${target_triple}/${target_dir}/remote-server"
+if [[ "$build_only" = true ]]; then
+    rm -rf target/mac-signing
+    mkdir -p target/mac-signing/app
+    ditto "$app_path" "target/mac-signing/app/$(basename "$app_path")"
+    cp "$remote_server" target/mac-signing/remote-server
+    tar -cf "target/unsigned-${arch_suffix}.tar" -C target/mac-signing app remote-server
+else
+    MACOS_SIGNING_IDENTITY="$signing_identity" \
+    MACOS_CERTIFICATE="$certificate" \
+    MACOS_CERTIFICATE_PASSWORD="$certificate_password" \
+    APPLE_NOTARIZATION_KEY="$notarization_key" \
+    APPLE_NOTARIZATION_KEY_ID="$notarization_key_id" \
+    APPLE_NOTARIZATION_ISSUER_ID="$notarization_issuer_id" \
+    MACOS_SIGNING_KEY="$signing_key" \
+      bash script/sign-mac "$app_path" "$target_triple" "$target_dir" "$channel" "$local_install" "$open_result" "$remote_server"
+fi

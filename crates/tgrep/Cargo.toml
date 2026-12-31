@@ -1,0 +1,27 @@
+[package]
+name = "tgrep"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "In-process tgrep search: matching, index lifecycle and filesystem-scan fallback"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/tgrep.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+fancy-regex.workspace = true
+fs2.workspace = true
+globset.workspace = true
+log.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+regex = { workspace = true, features = ["unicode"] }
+regex-syntax.workspace = true
+tgrep_core.workspace = true

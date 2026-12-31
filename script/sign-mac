@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+app_path=$1
+target_triple=$2
+target_dir=$3
+channel=$4
+local_install=$5
+open_result=$6
+remote_server=$7
+arch_suffix=${target_triple%%-*}
+identity=${MACOS_SIGNING_IDENTITY:-}
+can_code_sign=false
+
+if [[ -n "$identity${MACOS_CERTIFICATE:-}${MACOS_CERTIFICATE_PASSWORD:-}${APPLE_NOTARIZATION_KEY:-}${APPLE_NOTARIZATION_KEY_ID:-}${APPLE_NOTARIZATION_ISSUER_ID:-}" ]]; then
+    : "${identity:?Missing MACOS_SIGNING_IDENTITY}" "${MACOS_CERTIFICATE:?Missing MACOS_CERTIFICATE}" "${MACOS_CERTIFICATE_PASSWORD:?Missing MACOS_CERTIFICATE_PASSWORD}"
+    : "${APPLE_NOTARIZATION_KEY:?Missing APPLE_NOTARIZATION_KEY}" "${APPLE_NOTARIZATION_KEY_ID:?Missing APPLE_NOTARIZATION_KEY_ID}" "${APPLE_NOTARIZATION_ISSUER_ID:?Missing APPLE_NOTARIZATION_ISSUER_ID}"
+    can_code_sign=true
+
+    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/weft-signing.XXXXXXXX")
+    keychain="$temp_dir/signing.keychain-db"
+    cleanup() {
+        local status=$?
+        trap - EXIT
+        if [[ -f "$keychain" ]] && ! security delete-keychain "$keychain"; then
+            echo "Failed to delete temporary keychain: $keychain" >&2
+            status=1
+        fi
+        if ! rm -rf "$temp_dir"; then
+            echo "Failed to remove temporary signing directory: $temp_dir" >&2
+            status=1
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    security create-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
+    security unlock-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
+    security set-keychain-settings "$keychain"
+    printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$temp_dir/certificate.p12"
+    security import "$temp_dir/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+    rm "$temp_dir/certificate.p12"
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
+
+    /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$keychain" --sign "$identity" "$app_path/Contents/MacOS/cli" -v
+    /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$keychain" --sign "$identity" "$app_path/Contents/MacOS/git" -v
+    /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$keychain" --entitlements crates/zed/resources/zed.entitlements --sign "$identity" "$app_path/Contents/MacOS/weft" -v
+    /usr/bin/codesign --force --timestamp --options runtime --keychain "$keychain" --entitlements crates/zed/resources/zed.entitlements --sign "$identity" "$app_path" -v
+else
+    echo 'Signing locally without Developer ID or notarization.'
+    codesign --force --deep --entitlements crates/zed/resources/zed.entitlements --sign "${MACOS_SIGNING_KEY:--}" "$app_path" -v
+fi
+
+codesign --verify --deep --strict "$app_path"
+if [[ "$channel" == stable ]]; then
+    codesign --verify -R='identifier "io.github.jy.Weft"' "$app_path"
+fi
+
+bundle_name=$(basename "$app_path")
+if [[ "$local_install" = true ]]; then
+    rm -rf "/Applications/$bundle_name"
+    ditto "$app_path" "/Applications/$bundle_name"
+    echo "Installed application bundle: /Applications/$bundle_name"
+    if [[ "$open_result" = true ]]; then
+        open "/Applications/$bundle_name"
+    fi
+elif [[ "$open_result" = true ]]; then
+    open "$app_path"
+fi
+
+if [[ "$target_dir" = debug ]]; then
+    echo "Debug build detected - skipping DMG creation"
+    if [[ "$local_install" = false ]]; then
+        echo "Created application bundle: $app_path"
+    fi
+else
+    dmg_target_directory="target/${target_triple}/${target_dir}"
+    dmg_source_directory="${dmg_target_directory}/dmg"
+    dmg_file_path="${dmg_target_directory}/Weft-${arch_suffix}.dmg"
+    mkdir -p "$dmg_target_directory"
+    rm -rf "$dmg_source_directory"
+    mkdir -p "$dmg_source_directory"
+    mv "$app_path" "$dmg_source_directory"
+    cp LICENSE-GPL LICENSE-APACHE "$dmg_source_directory/"
+    ln -s /Applications "$dmg_source_directory/Applications"
+    hdiutil create -volname Weft -srcfolder "$dmg_source_directory" -ov -format UDZO "$dmg_file_path"
+    rm "$dmg_source_directory/Applications"
+
+    if [[ "$can_code_sign" = true ]]; then
+        /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$keychain" --sign "$identity" "$dmg_file_path" -v
+        printf '%s' "$APPLE_NOTARIZATION_KEY" > "$temp_dir/notarization.p8"
+        xcode_bin_dir_path="$(xcode-select -p)/usr/bin"
+        "$xcode_bin_dir_path/notarytool" submit --wait --key "$temp_dir/notarization.p8" --key-id "$APPLE_NOTARIZATION_KEY_ID" --issuer "$APPLE_NOTARIZATION_ISSUER_ID" "$dmg_file_path"
+        rm "$temp_dir/notarization.p8"
+        "$xcode_bin_dir_path/stapler" staple "$dmg_file_path"
+    fi
+    if [[ "$open_result" = true ]]; then
+        open "$dmg_target_directory"
+    fi
+fi
+
+if [[ "$can_code_sign" = true ]]; then
+    /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$keychain" --entitlements crates/zed/resources/zed.entitlements --sign "$identity" "$remote_server" -v
+fi
+gzip -f --stdout --best "$remote_server" > "target/zed-remote-server-macos-${arch_suffix}.gz"

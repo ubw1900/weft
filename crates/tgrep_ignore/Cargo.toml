@@ -1,0 +1,34 @@
+# Vendored copy of `ignore 0.4.25` with tgrep's local patch (see PATCHES.md).
+# Renamed so it does not collide with the registry `ignore` used elsewhere in
+# Zed; the library keeps the name `ignore`.
+[package]
+name = "tgrep_ignore"
+version = "0.4.25"
+edition.workspace = true
+publish.workspace = true
+license = "Unlicense OR MIT"
+description = "Vendored ignore 0.4.25 with tgrep's patches"
+
+[lib]
+name = "ignore"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+simd-accel = []
+
+[dependencies]
+crossbeam-deque = "0.8.3"
+globset.workspace = true
+log.workspace = true
+memchr.workspace = true
+regex-automata = { version = "0.4.0", default-features = false, features = ["std", "perf", "syntax", "meta", "nfa", "hybrid", "dfa-onepass"] }
+same-file.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.2"
+
+[dev-dependencies]
+bstr = { version = "1.6.2", default-features = false, features = ["std"] }
+crossbeam-channel = "0.5.15"

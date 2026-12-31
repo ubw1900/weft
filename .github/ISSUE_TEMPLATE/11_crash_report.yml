@@ -1,0 +1,32 @@
+name: 报告崩溃或卡死
+description: 报告 Weft 崩溃、闪退或无响应的问题。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索 [已有 Issue](https://github.com/ubw1900/weft/issues)，避免重复报告。
+        Issue 是公开的：不要提交敏感日志、转储或其他包含密钥、令牌、个人信息、私有代码和文件路径的数据。只分享确认安全的脱敏信息。
+  - type: textarea
+    attributes:
+      label: 复现步骤
+      description: 请按顺序描述操作；如果无法稳定复现，请说明发生频率和已知条件。
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 崩溃或卡死的表现
+      description: 请说明实际发生了什么，以及是否有错误提示。
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Weft 版本、操作系统及架构
+      placeholder: 例如 Weft 版本号、Windows 版本、x64
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: 补充信息
+      description: 可提供确认安全的脱敏错误信息和相关截图；不要上传完整日志或崩溃转储。
+    validations:
+      required: false
