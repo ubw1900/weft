@@ -26,7 +26,7 @@ impl Recovery {
     }
 }
 
-fn context_snapshot(usage: TokenUsage, max_tokens: u64) -> acp_thread::TokenUsage {
+pub(super) fn context_snapshot(usage: TokenUsage, max_tokens: u64) -> acp_thread::TokenUsage {
     acp_thread::TokenUsage {
         max_tokens,
         used_tokens: usage.total_tokens(),
@@ -92,8 +92,15 @@ impl CancelledTurn {
     }
 }
 
+pub(super) struct Compaction<'a> {
+    pub(super) id: &'a acp_thread::ContextCompactionId,
+    pub(super) end_ix: usize,
+    pub(super) text: &'a mut String,
+}
+
 pub(super) struct ActiveTurn {
     session: Session,
+    compacting: bool,
     prompt: Task<Result<acp::PromptResponse>>,
     submitted_up_to: usize,
     history_changed: bool,
@@ -138,7 +145,9 @@ impl AntigravityTools for Tools {
 
     fn begin(&self, _: Vec<acp_v2::ContentBlock>, cx: &mut App) -> Result<Option<String>> {
         self.thread.read_with(cx, |thread, cx| {
-            thread.is_plan_mode().then(|| thread.plan_mode_reminder(cx))
+            let compacting = thread.running_turn.as_ref().and_then(|turn| turn.antigravity.as_ref())
+                .is_some_and(|active| active.compacting);
+            (thread.is_plan_mode() && !compacting).then(|| thread.plan_mode_reminder(cx))
         })
     }
 
@@ -149,6 +158,10 @@ impl AntigravityTools for Tools {
             ensure!(!active.history_changed, "Antigravity 对话历史已变化，请重新发送");
             let pending = thread.messages.get(active.session.synced_up_to..active.submitted_up_to)
                 .context("Antigravity 对话历史已变化")?;
+            // The summary prompt is not a message in the thread, so even a trailing user message is history.
+            if active.compacting {
+                return history_blocks(pending, budget);
+            }
             // A switch between native tool rounds can follow either a tool result or its compaction.
             let history = match pending.split_last() {
                 Some((last, history)) if matches!(last.as_ref(), Message::User(_) | Message::Resume) => history,
@@ -160,7 +173,9 @@ impl AntigravityTools for Tools {
 
     fn update_tool_preview(&self, id: &str, name: &str, pending: bool, cx: &mut App) {
         self.thread.update(cx, |thread, cx| {
-            if thread.running_turn.as_ref().is_some_and(|turn| turn.antigravity.is_some()) {
+            if thread.running_turn.as_ref().and_then(|turn| turn.antigravity.as_ref())
+                .is_some_and(|active| !active.compacting)
+            {
                 thread.update_external_tool_preview(id, name, pending, cx);
             }
         }).log_err();
@@ -174,8 +189,9 @@ impl AntigravityTools for Tools {
         cx: &mut App,
     ) -> Task<Result<serde_json::Value>> {
         let call = self.thread.update(cx, |thread, cx| {
-            ensure!(thread.running_turn.as_ref().is_some_and(|turn| turn.antigravity.is_some()),
-                "Antigravity 请求已结束");
+            let active = thread.running_turn.as_ref().and_then(|turn| turn.antigravity.as_ref())
+                .context("Antigravity 请求已结束")?;
+            ensure!(!active.compacting, "压缩对话时不能调用工具，请直接返回摘要");
             thread.drain_antigravity_updates(cx);
             thread.external_call(self.owner.clone(), name, arguments, cancellation, cx)
         });
@@ -263,7 +279,7 @@ impl Thread {
             && let Ok(update) = active.session.updates.try_recv()
         {
             let events = turn.event_stream.clone();
-            self.handle_antigravity_update(update, &events, cx);
+            self.handle_antigravity_update(update, &events, None, cx);
         }
     }
 
@@ -511,6 +527,9 @@ impl Thread {
         });
         let Some(usage) = usage else { return };
         self.replace_request_usage(usage.total);
+        if turn.compacting {
+            return;
+        }
         // A single ACP prompt can run multiple model calls. Only the last one
         // occupies the context window; the cost and hit rate cover all of them.
         if turn.reported_context && let Some(context) = &mut self.antigravity_usage {
@@ -547,10 +566,15 @@ impl Thread {
         if turn.history_changed {
             self.antigravity_usage = None;
             self.antigravity_rollover = Some(AcpRolloverReason::HistoryChanged);
+            ensure!(!turn.compacting, "Antigravity 对话历史已变化，请重新压缩");
             return Ok(reason);
         }
         if !matches!(reason, acp_v2::StopReason::Cancelled) {
             self.record_antigravity_usage(&turn, response.usage.as_ref(), cx);
+        }
+        // The CLI now contains a summary request that the local transcript will never replay.
+        if turn.compacting {
+            return Ok(reason);
         }
         let cancel_reason = turn.cancel_reason();
         let mut session = turn.session;
@@ -579,6 +603,14 @@ impl Thread {
     ) {
         use gpui::FutureExt as _;
 
+        if turn.compacting {
+            let unsent = turn.can_restore_unsent();
+            if turn.session.backend.cancel(cx).log_err() == Some(false) && unsent {
+                self.antigravity_session = Some(turn.session);
+            }
+            return;
+        }
+
         // The ACP response can already be complete when the UI stop wins the outer select.
         if let Some(result) = (&mut turn.prompt).now_or_never() {
             let response = match result {
@@ -597,7 +629,7 @@ impl Thread {
             }
             while let Ok(update) = turn.session.updates.try_recv() {
                 turn.reported_context |= matches!(update, acp::SessionUpdate::UsageUpdate(_));
-                self.handle_antigravity_update(update, events, cx);
+                self.handle_antigravity_update(update, events, None, cx);
             }
             self.finish_antigravity(turn, response, cx).log_err();
             return;
@@ -812,6 +844,7 @@ impl Thread {
         this: &WeakEntity<Self>,
         events: &ThreadEventStream,
         model: String,
+        mut compaction: Option<Compaction<'_>>,
         cx: &mut AsyncApp,
     ) -> Result<acp_v2::StopReason> {
         let (project, owner, ready, effort, plan, prompt_id, login_scope) = this.update(cx, |thread, cx| {
@@ -967,7 +1000,13 @@ impl Thread {
                 ensure!(Rc::ptr_eq(&session.backend, &backend), "Antigravity 会话已变化");
                 ensure!(!recovering || session.synced_up_to == thread.messages.len(),
                     "对话历史已变化，已停止 Antigravity 自动恢复");
-                let content = thread.antigravity_prompt(session.synced_up_to)?;
+                let (content, submitted_up_to) = if let Some(compaction) = &compaction {
+                    ensure!(session.synced_up_to <= compaction.end_ix && compaction.end_ix <= thread.messages.len(),
+                        "Antigravity 对话历史已变化，请重新压缩");
+                    (vec![COMPACTION_PROMPT.to_owned().into()], compaction.end_ix)
+                } else {
+                    (thread.antigravity_prompt(session.synced_up_to)?, thread.messages.len())
+                };
                 thread.begin_request_usage(antigravity_model_cost_info(&model, cx));
                 let turn = thread.running_turn.as_mut().context("请求已取消")?;
                 let mut session = thread.antigravity_session.take().context("Antigravity 会话已失效")?;
@@ -982,20 +1021,25 @@ impl Thread {
                 turn.antigravity = Some(ActiveTurn {
                     prompt: backend.prompt(content, rollover, history_prefix_hash, &workspace, cx),
                     session,
-                    submitted_up_to: thread.messages.len(),
+                    submitted_up_to,
+                    compacting: compaction.is_some(),
                     history_changed: false,
                     reported_context: false,
                 });
-                if first_prompt && thread.title.is_none() && AgentSettings::get_global(cx).auto_generate_thread_titles {
+                if compaction.is_none() && first_prompt && thread.title.is_none()
+                    && AgentSettings::get_global(cx).auto_generate_thread_titles
+                {
                     thread.generate_title(cx);
                 }
                 anyhow::Ok(())
             })??;
             first_prompt = false;
-            let error = match Self::await_antigravity_response(this, events, reused && !recovering, cx).await {
+            let error = match Self::await_antigravity_response(
+                this, events, reused && !recovering, compaction.as_mut(), cx,
+            ).await {
                 Ok(Some(stop)) => return Ok(stop),
                 Ok(None) => continue,
-                Err(error) if EmbeddedAntigravitySession::interrupted(&error) => error,
+                Err(error) if compaction.is_none() && EmbeddedAntigravitySession::interrupted(&error) => error,
                 Err(error) => return Err(error),
             };
             let Some(&delay) = RETRY_DELAYS.get(retries) else {
@@ -1064,6 +1108,7 @@ impl Thread {
         this: &WeakEntity<Self>,
         events: &ThreadEventStream,
         allow_rollover: bool,
+        mut compaction: Option<&mut Compaction<'_>>,
         cx: &mut AsyncApp,
     ) -> Result<Option<acp_v2::StopReason>> {
         let mut saw_output = false;
@@ -1078,7 +1123,7 @@ impl Thread {
                         let is_usage = matches!(update, acp::SessionUpdate::UsageUpdate(_));
                         active.reported_context |= is_usage;
                         saw_output |= !is_usage;
-                        thread.handle_antigravity_update(update, events, cx);
+                        thread.handle_antigravity_update(update, events, compaction.as_deref_mut(), cx);
                     }
                     Poll::Ready(None) => {
                         thread.antigravity_rollover = Some(AcpRolloverReason::ConnectionLost);
@@ -1096,7 +1141,7 @@ impl Thread {
                             Ok(response) => {
                                 return Poll::Ready(thread.finish_antigravity(active, response, cx).map(Some));
                             }
-                            Err(error) if EmbeddedAntigravitySession::interrupted(&error) => {
+                            Err(error) if !active.compacting && EmbeddedAntigravitySession::interrupted(&error) => {
                                 running.antigravity_before_send = None;
                                 thread.retain_interrupted_session(active, cx)
                                     .map_err(|reason| anyhow!("{error}；{reason}"))?;
@@ -1128,7 +1173,13 @@ impl Thread {
         }).await
     }
 
-    fn handle_antigravity_update(&mut self, update: acp::SessionUpdate, events: &ThreadEventStream, cx: &mut Context<Self>) {
+    fn handle_antigravity_update(
+        &mut self,
+        update: acp::SessionUpdate,
+        events: &ThreadEventStream,
+        compaction: Option<&mut Compaction<'_>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending_message.as_ref().is_some_and(|message| !message.tool_results.is_empty())
             && !self.has_pending_antigravity_tool()
         {
@@ -1143,6 +1194,13 @@ impl Thread {
             acp::SessionUpdate::AgentMessageChunk(chunk)
             | acp::SessionUpdate::AgentThoughtChunk(chunk) => {
                 if let acp::ContentBlock::Text(text) = chunk.content {
+                    if let Some(compaction) = compaction {
+                        if !is_thought {
+                            events.send_context_compaction_update(compaction.id.clone(), &text.text);
+                            compaction.text.push_str(&text.text);
+                        }
+                        return;
+                    }
                     events.send_batched_text(&text.text, is_thought, cx.background_executor().now());
                     if is_thought {
                         self.pending_message().from_antigravity = true;
@@ -1155,6 +1213,9 @@ impl Thread {
             acp::SessionUpdate::UsageUpdate(usage) => {
                 if let Some(report) = AntigravityPromptUsage::from_update(&usage) {
                     self.replace_request_usage(report.total);
+                }
+                if compaction.is_some() {
+                    return;
                 }
                 let context = TokenUsage { input_tokens: usage.used, ..Default::default() };
                 self.antigravity_usage = Some(context_snapshot(context, usage.size));

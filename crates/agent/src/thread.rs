@@ -3830,24 +3830,6 @@ impl Thread {
         cut_ix
     }
 
-    /// The request summarizing `messages[..end_ix]`, and the first message kept as text.
-    fn prepare_compaction(
-        &mut self,
-        end_ix: usize,
-        cx: &App,
-    ) -> Result<(LanguageModel, LanguageModelRequest, usize)> {
-        if let Some(binding) = &self.collaboration {
-            binding.validate_request(self, cx)?;
-        }
-        let model = self
-            .compaction_model(cx)
-            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
-        let cut_ix = self.compaction_cut_ix(end_ix);
-        let request = self.build_compaction_request(end_ix, cut_ix, &model, cx);
-        self.begin_request_usage(model.model_cost_info());
-        Ok((model, request, cut_ix))
-    }
-
     /// The unfinished plan or, without one, to-do list that a compaction carries along.
     async fn plan_snapshot(
         this: &WeakEntity<Self>,
@@ -4281,9 +4263,7 @@ impl Thread {
         cx: &mut Context<Self>,
     ) -> Result<mpsc::UnboundedReceiver<Result<ThreadEvent>>> {
         ensure!(!self.is_context_search(), "内部代码检索会话不支持上下文压缩");
-        if self.compaction_model(cx).is_none() {
-            return Err(anyhow!(NoModelConfiguredError));
-        }
+        self.compaction_model(cx)?;
 
         // Flush any pending message and cancel an in-flight turn before we
         // start, mirroring `run_turn` so a stray completion can't race with the
@@ -4350,7 +4330,7 @@ impl Thread {
                     }
                 }
 
-                _ = this.update(cx, |this, _| this.running_turn.take());
+                this.update(cx, |this, cx| { this.take_running_turn(cx); }).log_err();
             }
         });
         self.running_turn = Some(RunningTurn::new(
@@ -4871,7 +4851,7 @@ impl Thread {
                 return Ok(acp_v2::StopReason::Cancelled);
             }
             if let Some(model) = this.read_with(cx, |thread, _| thread.antigravity_model().map(str::to_owned))? {
-                let turn = Self::run_turn_antigravity(this, event_stream, model, cx).fuse();
+                let turn = Self::run_turn_antigravity(this, event_stream, model, None, cx).fuse();
                 futures::pin_mut!(turn);
                 return futures::select_biased! {
                     _ = cancellation_rx.changed().fuse() => Ok(acp_v2::StopReason::Cancelled),
@@ -5296,6 +5276,56 @@ impl Thread {
         .await
     }
 
+    async fn generate_compaction_summary(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        compaction_id: &acp_thread::ContextCompactionId,
+        end_ix: usize,
+        cx: &mut AsyncApp,
+    ) -> Result<(CompactionSummary, usize)> {
+        let (model, cut_ix) = this.read_with(cx, |thread, cx| {
+            if let Some(binding) = &thread.collaboration {
+                binding.validate_request(thread, cx)?;
+            }
+            anyhow::Ok((thread.compaction_model(cx)?, thread.compaction_cut_ix(end_ix)))
+        })??;
+        let mut summary = CompactionSummary::default();
+        match model {
+            CompactionModel::Antigravity(model) => {
+                let compaction = antigravity::Compaction {
+                    id: compaction_id,
+                    end_ix,
+                    text: &mut summary.text,
+                };
+                let reason = Self::run_turn_antigravity(this, event_stream, model, Some(compaction), cx).await?;
+                ensure!(matches!(reason, acp_v2::StopReason::EndTurn), "Antigravity 压缩未正常结束：{reason:?}");
+            }
+            CompactionModel::Native(model) => {
+                let request = this.update(cx, |thread, cx| {
+                    let request = thread.build_compaction_request(end_ix, cut_ix, &model, cx);
+                    thread.begin_request_usage(model.model_cost_info());
+                    request
+                })?;
+                let provider = cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
+                let mut stream = provider.stream_completion(&model, request, cx).await?;
+                while let Some(event) = stream.next().await {
+                    let event = event?;
+                    match &event {
+                        LanguageModelCompletionEvent::Text(text) => {
+                            event_stream.send_context_compaction_update(compaction_id.clone(), text);
+                        }
+                        LanguageModelCompletionEvent::UsageUpdate(usage) => {
+                            this.update(cx, |thread, _| thread.accumulate_token_usage(*usage))?;
+                        }
+                        _ => {}
+                    }
+                    summary.apply(event)?;
+                }
+            }
+        }
+        Ok((summary, cut_ix))
+    }
+
     /// Compacts `messages[..end_ix]`.
     async fn stream_compaction(
         this: &WeakEntity<Self>,
@@ -5316,56 +5346,10 @@ impl Thread {
             acp_thread::ContextCompactionStatus::InProgress,
         );
         let result: Result<ControlFlow<()>> = async {
-            let (model, request, kept_start_ix) =
-                this.update(cx, |this, cx| this.prepare_compaction(end_ix, cx))??;
-            let provider = cx
-                .update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
-            let stream = futures::select_biased! {
-                _ = cancellation_rx.changed().fuse() => {
-                    if *cancellation_rx.borrow() {
-                        log::debug!("压缩在请求开始前被取消");
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                result = provider.stream_completion(&model, request, cx).fuse() => result,
+            let (summary, kept_start_ix) = futures::select_biased! {
+                _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                result = Self::generate_compaction_summary(this, event_stream, &compaction_id, end_ix, cx).fuse() => result?,
             };
-            let mut stream = stream?;
-
-            let mut summary = CompactionSummary::default();
-            loop {
-                let event = futures::select_biased! {
-                    _ = cancellation_rx.changed().fuse() => {
-                        if *cancellation_rx.borrow() {
-                            log::debug!("压缩在总结时被取消");
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        continue;
-                    }
-                    event = stream.next().fuse() => event,
-                };
-
-                if *cancellation_rx.borrow() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                let Some(event) = event else {
-                    break;
-                };
-
-                let event = event?;
-                match &event {
-                    LanguageModelCompletionEvent::Text(text) => {
-                        event_stream.send_context_compaction_update(compaction_id.clone(), text);
-                    }
-                    LanguageModelCompletionEvent::UsageUpdate(usage) => {
-                        this.update(cx, |this, _cx| {
-                            this.accumulate_token_usage(*usage);
-                        })?;
-                    }
-                    _ => {}
-                }
-                summary.apply(event)?;
-            }
 
             let mut text = summary.text.trim().to_string();
             if text.is_empty() {
@@ -5414,7 +5398,7 @@ impl Thread {
                 // A compaction replaces the whole prefix, even when the marker follows the last synced message.
                 this.antigravity_session = None;
                 this.antigravity_recovery = None;
-                this.antigravity_usage = None;
+                let previous_usage = this.antigravity_usage.take();
                 this.retained_history_revision += 1;
                 this.goal_review.shift_for_insertion(position);
                 if let Some(goal) = &mut this.goal { goal.shift_for_insertion(position); }
@@ -5432,6 +5416,10 @@ impl Thread {
                         ..Default::default()
                     };
                     this.request_token_usage.insert(marker_id, usage);
+                    if this.antigravity_model().is_some() {
+                        let max_tokens = previous_usage.map_or(0, |previous| previous.max_tokens);
+                        this.antigravity_usage = Some(antigravity::context_snapshot(usage, max_tokens));
+                    }
                     cx.emit(TokenUsageUpdated(this.latest_token_usage()));
                 }
                 cx.notify();
@@ -7363,13 +7351,17 @@ impl Thread {
         Some(end_index)
     }
 
-    fn compaction_model(&self, cx: &App) -> Option<LanguageModel> {
-        if self.collaboration.is_some() {
-            return self.model().cloned();
+    fn compaction_model(&self, cx: &App) -> Result<CompactionModel> {
+        if self.collaboration.is_none() {
+            if let Some(model) = LanguageModelRegistry::read_global(cx).compaction_model() {
+                return Ok(CompactionModel::Native(model));
+            }
+            if let Some(model) = self.antigravity_model() {
+                return Ok(CompactionModel::Antigravity(model.to_owned()));
+            }
         }
-        LanguageModelRegistry::read_global(cx)
-            .compaction_model()
-            .or_else(|| self.model().cloned())
+        self.model().cloned().map(CompactionModel::Native)
+            .ok_or_else(|| anyhow!(NoModelConfiguredError))
     }
 
     /// Summarizes `messages[..end_ix]`.
@@ -7680,6 +7672,11 @@ fn compaction_input_capacity(input_limit: u64, combined_limit: Option<u64>) -> u
 }
 
 /// A compaction summary being streamed.
+enum CompactionModel {
+    Native(LanguageModel),
+    Antigravity(String),
+}
+
 #[derive(Default)]
 struct CompactionSummary {
     text: String,

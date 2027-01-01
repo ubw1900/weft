@@ -310,8 +310,7 @@ pub(crate) fn refresh(source: &mut ThreadView, force: bool, cx: &mut Context<Thr
 
 fn ready_roots(source: &ThreadView, cx: &App) -> Vec<PathBuf> {
     if source.validate_team_session(cx).is_err() { return Vec::new(); }
-    let target = if enabled(source, cx) { TeamProjectTarget::Settings } else { TeamProjectTarget::Draft };
-    selectable_roots(source, target, cx)
+    selectable_roots(source, TeamProjectTarget::Settings, cx)
 }
 
 fn selectable_roots(source: &ThreadView, target: TeamProjectTarget, cx: &App) -> Vec<PathBuf> {
@@ -382,19 +381,6 @@ pub(crate) fn default_root<'a>(source: &'a ThreadView, cx: &'a App) -> Option<&'
     resolve_root(source, preferences(source, cx).filter(|mode| mode.mode == CollaborationMode::Deliver).and_then(|mode| mode.root.as_ref()))
 }
 
-fn draft_root<'a>(source: &'a ThreadView, cx: &'a App) -> Option<&'a PathBuf> {
-    if let Some(mode) = settings(source, cx) {
-        return mode.root.as_ref();
-    }
-    if source.team_draft_root.as_deref().is_some_and(agent::collaboration::is_input_root) {
-        return source.team_draft_root.as_ref();
-    }
-    if source.team_draft_root.is_none() && source.team_capabilities.results.len() > 1 {
-        return None;
-    }
-    resolve_root(source, source.team_draft_root.as_ref())
-}
-
 fn resolve_root<'a>(source: &'a ThreadView, selected: Option<&'a PathBuf>) -> Option<&'a PathBuf> {
     if let Some(root) = selected {
         // Never silently redirect a task when its previous project disappears.
@@ -423,7 +409,6 @@ pub(crate) fn forget(id: ThreadId, cx: &mut App) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TeamProjectTarget {
-    Draft,
     Activate,
     ActivateShared,
     Settings,
@@ -448,18 +433,8 @@ pub(crate) fn select_project(
     ensure!(!is_active(&source.session_id.0, cx), "请等待本轮协作结束后再更改设置");
     ensure!(selectable_roots(source, target, cx).contains(&root), "目标目录已移除或无法隔离，请重新选择项目");
     let analysis = target.is_shared(source, cx) || agent::collaboration::is_input_root(&root);
-    match target {
-        TeamProjectTarget::Draft => {
-            ensure!(
-                !enabled(source, cx)
-                    && matches!(team_input(source, cx), Some(TeamInput::SelectProject | TeamInput::Start)),
-                "协作草稿已改变，请重新发送"
-            );
-            source.team_draft_root = Some(root);
-            return Ok(());
-        }
-        TeamProjectTarget::Settings => ensure!(enabled(source, cx), "已退出协作，请重新选择 Team"),
-        TeamProjectTarget::Activate | TeamProjectTarget::ActivateShared => {}
+    if target == TeamProjectTarget::Settings {
+        ensure!(enabled(source, cx), "已退出协作，请重新选择 Team");
     }
     let default_model = if preferences(source, cx).is_none_or(|mode| mode.models.is_empty()) {
         let thread = source.as_native_thread(cx).context("主会话不存在")?;
@@ -467,7 +442,6 @@ pub(crate) fn select_project(
     } else {
         None
     };
-    source.team_draft_root = None;
     let owner = cx.weak_entity();
     let mode = cx.default_global::<TeamModes>().settings.entry(source.root_thread_id).or_default();
     mode.owner = Some(owner);
@@ -494,7 +468,7 @@ fn project_name(root: &Path) -> String {
     root.file_name().unwrap_or_else(|| root.as_os_str()).to_string_lossy().into_owned()
 }
 
-pub(crate) fn project_button(root: Option<&Path>) -> Button {
+fn project_button(root: Option<&Path>) -> Button {
     let label = root.map(project_name).unwrap_or_else(|| "选择项目".into());
     Button::new("team-project", label)
         .tab_index(0_isize)
@@ -514,18 +488,16 @@ pub(crate) fn project_picker(
         .menu(move |window, cx| {
             let source = owner.upgrade()?;
             let source = source.read(cx);
-            let target = if from_composer { source.team_project_target } else { TeamProjectTarget::Settings };
-            let target = if target == TeamProjectTarget::Activate && !source.team_capabilities.ready() {
-                TeamProjectTarget::ActivateShared
+            let target = if !from_composer {
+                TeamProjectTarget::Settings
+            } else if source.team_capabilities.ready() {
+                TeamProjectTarget::Activate
             } else {
-                target
+                TeamProjectTarget::ActivateShared
             };
             let mut roots = selectable_roots(source, target, cx);
             if roots.is_empty() { return None; }
-            let selected = match target {
-                TeamProjectTarget::Draft => draft_root(source, cx),
-                TeamProjectTarget::Activate | TeamProjectTarget::ActivateShared | TeamProjectTarget::Settings => default_root(source, cx),
-            }.cloned();
+            let selected = default_root(source, cx).cloned();
             if let Some(active) = active_project_root(source, cx) {
                 roots.sort_by_key(|root| root.as_path() != active.as_ref());
             }
@@ -677,7 +649,7 @@ impl TeamPanel {
             ensure!(!is_active(&source.session_id.0, cx), "请等待本轮协作结束");
             let confirmation = if fresh { None } else {
                 let round = latest_round(source, cx).context("找不到原协作，请新建协作")?;
-                let models = requested_members(source, cx)?;
+                let models = settings(source, cx).context("请先开启协作")?.members(source, cx)?;
                 Some((round.id().to_owned(), recipients(&parent_model(source, cx)?, &models)))
             };
             let mode = cx.default_global::<TeamModes>().settings.get_mut(&source.root_thread_id).context("请先开启协作")?;
@@ -1449,7 +1421,6 @@ fn continuation(source: &ThreadView, cx: &App) -> Result<Option<Round>, &'static
 
 pub(crate) enum TeamInput {
     Configure,
-    SelectProject,
     Start,
     Continue(u64),
     Blocked(&'static str),
@@ -1460,7 +1431,6 @@ impl TeamInput {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Configure => "打开协作设置",
-            Self::SelectProject => "选择本次协作项目",
             Self::Start => "发送协作任务",
             Self::Continue(_) => "继续上轮协作",
             Self::Blocked(reason) => reason,
@@ -1473,34 +1443,18 @@ pub(crate) fn team_input(source: &ThreadView, cx: &Context<ThreadView>) -> Optio
     let session: &str = &source.session_id.0;
     let active = cx.try_global::<ActiveTeams>().and_then(|teams| teams.0.get(session));
     let mode = settings(source, cx);
-    let text = source.message_editor.read(cx).text(cx);
-    if active.is_none() && mode.is_none() {
-        if text.split_whitespace().next() != Some("/team") || source.as_native_connection(cx).is_none() { return None; }
-        // A slash command is a single run, not an opt-in for all subsequent messages.
-        return Some(if task_text(&text).is_empty() {
-            TeamInput::Blocked("请在 /team 后输入本次协作任务，或在模式菜单中选择 Team")
-        } else if source.validate_team_session(cx).is_err() {
-            TeamInput::Blocked("请先切换到 Agent 模式再使用 /team")
-        } else if draft_root(source, cx).is_none() {
-            TeamInput::SelectProject
-        } else {
-            TeamInput::Start
-        });
-    }
-    let ready = mode.and_then(|mode| mode.root.as_ref())
-        .is_some_and(|root| selectable_roots(source, TeamProjectTarget::Settings, cx).contains(root));
-    if text.trim_start().starts_with('/') {
-        if text.split_whitespace().next() != Some("/team") {
-            return analyzing(source, cx).then_some(TeamInput::Blocked("共享协作不执行其他斜杠命令，请先退出协作"));
-        }
-        if (active.is_none() && !ready) || task_text(&text).is_empty() { return Some(TeamInput::Configure); }
+    if active.is_none() && mode.is_none() { return None; }
+    if source.message_editor.read(cx).text(cx).trim_start().starts_with('/') {
+        return analyzing(source, cx).then_some(TeamInput::Blocked("共享协作不执行斜杠命令，请先退出协作"));
     }
     let Some(active) = active else {
         if source.validate_team_session(cx).is_err() {
             return Some(TeamInput::Blocked("当前会话无法执行协作，请重新选择 Team 或退出协作"));
         }
-        if mode.is_some_and(|mode| mode.root.is_none()) { return Some(TeamInput::Configure); }
-        if !ready { return Some(TeamInput::Blocked("原协作目录不可用，请重新检测或选择目录")); }
+        let Some(root) = mode?.root.as_ref() else { return Some(TeamInput::Configure) };
+        if !selectable_roots(source, TeamProjectTarget::Settings, cx).contains(root) {
+            return Some(TeamInput::Blocked("原协作目录不可用，请重新检测或选择目录"));
+        }
         return Some(match continuation(source, cx) {
             Ok(Some(round)) => TeamInput::Continue(round.number().saturating_add(1)),
             Ok(None) => TeamInput::Start,
@@ -1633,21 +1587,6 @@ struct CollaborationView {
     summarizing: bool,
 }
 
-pub(crate) fn task_text(input: &str) -> &str {
-    let input = input.trim_start();
-    if input.split_whitespace().next() == Some("/team") {
-        input.strip_prefix("/team").unwrap_or(input).trim_start()
-    } else { input }
-}
-
-fn requested_members(source: &ThreadView, cx: &App) -> Result<Vec<MemberModel>> {
-    if let Some(mode) = settings(source, cx) {
-        return mode.members(source, cx);
-    }
-    let parent = source.as_native_thread(cx).context("主会话不存在")?;
-    Ok(vec![MemberModel::from_parent(parent.read(cx))?; 2])
-}
-
 pub(crate) fn start(source: &ThreadView, window: &mut Window, cx: &mut Context<ThreadView>) -> Result<()> {
     ensure!(!is_active(&source.session_id.0, cx), "当前对话已有协作任务");
     let launch = Launch::from_composer(source, window, cx)?;
@@ -1666,23 +1605,17 @@ pub(crate) struct ParentSubmission {
 #[derive(Clone)]
 struct RoundRequest {
     mode: CollaborationMode,
-    thread_id: Option<ThreadId>,
+    thread_id: ThreadId,
     previous: Vec<Round>,
-}
-
-fn request_mode(settings: Option<&TeamSettings>, root: &Path) -> CollaborationMode {
-    if let Some(settings) = settings { return settings.mode; }
-    if agent::collaboration::is_input_root(root) { CollaborationMode::Investigate } else { CollaborationMode::Deliver }
 }
 
 impl RoundRequest {
     fn validate(&self, source: &ThreadView, root: &Path, models: &[MemberModel], cx: &App) -> Result<Vec<MemberModel>> {
-        let mode = settings(source, cx);
-        let current_models = requested_members(source, cx)?;
-        // A one-shot retry belongs to the submitted request, not to the next draft.
-        ensure!(mode.map(|_| source.root_thread_id) == self.thread_id
-            && request_mode(mode, root) == self.mode
-            && mode.is_none_or(|mode| mode.root.as_deref() == Some(root))
+        let mode = settings(source, cx).context("已退出协作，请重新选择 Team")?;
+        let current_models = mode.members(source, cx)?;
+        ensure!(source.root_thread_id == self.thread_id
+            && mode.mode == self.mode
+            && mode.root.as_deref() == Some(root)
             && current_models.iter().map(|member| &member.id).eq(models.iter().map(|member| &member.id)),
             "协作配置已改变，请重新发送");
         let latest = continuation(source, cx).map_err(|reason| anyhow::anyhow!("{reason}"))?;
@@ -1717,7 +1650,8 @@ pub(crate) fn retry(source: &ThreadView, cx: &mut Context<ThreadView>) -> Result
         anyhow::bail!("原协作请求未被接受，请重新发送");
     };
     ensure!(ready_roots(source, cx).contains(&retry.root), "原协作目录尚不可用");
-    ensure!(settings(source, cx).is_none_or(|mode| mode.shared.is_none()), "历史共享设置已改变，请确认后重新发送");
+    let mode = settings(source, cx).context("已退出协作，请重新选择 Team")?;
+    ensure!(mode.shared.is_none(), "历史共享设置已改变，请确认后重新发送");
     retry.files.ensure_current(parent.project().read(cx), &retry.root, cx)?;
     let models = retry.round.validate(source, &retry.root, &retry.models, cx)?;
     let launch = Launch {
@@ -1784,12 +1718,12 @@ fn validate_materials(files: &FilePolicy, content: &[acp::ContentBlock], project
 
 impl Launch {
     fn from_composer(source: &ThreadView, window: &Window, cx: &mut App) -> Result<Self> {
-        let root = draft_root(source, cx).context("请先选择协作项目")?.clone();
-        let models = requested_members(source, cx)?;
+        let mode = settings(source, cx).context("请先选择 Team")?;
+        let root = mode.root.clone().context("请先选择协作项目")?;
+        let models = mode.members(source, cx)?;
         ensure!((2..=4).contains(&models.len()), "请在协作设置中选择 2–4 名成员");
-        let mode = settings(source, cx);
-        let choice = request_mode(mode, &root);
-        let shared = mode.filter(|mode| mode.mode == CollaborationMode::Deliver).and_then(|mode| mode.shared.as_deref());
+        let choice = mode.mode;
+        let shared = if choice == CollaborationMode::Deliver { mode.shared.as_deref() } else { None };
         let parent_id = parent_model(source, cx)?;
         let native = source.as_native_thread(cx).context("主会话不存在")?;
         let latest = continuation(source, cx).map_err(|reason| anyhow::anyhow!("{reason}"))?;
@@ -1797,9 +1731,9 @@ impl Launch {
         let same_model = models.iter().all(|model| model.id == parent_id);
         let inherit_history = choice == CollaborationMode::Deliver && shared.is_none() && same_model && match &latest {
             Some(round) => round.same_recipients(parent_id.as_str(), &models),
-            None => !mode.is_some_and(|mode| mode.fresh) && !native.read(cx).has_collaboration_request(),
+            None => !mode.fresh && !native.read(cx).has_collaboration_request(),
         };
-        let round = RoundRequest { mode: choice, thread_id: mode.map(|_| source.root_thread_id), previous };
+        let round = RoundRequest { mode: choice, thread_id: source.root_thread_id, previous };
         let mut context = shared.into_iter().flatten()
             .map(|message| format!("Selected conversation history (background):\n{message}"))
             .collect::<Vec<_>>();
@@ -1821,7 +1755,7 @@ impl Launch {
         let plan = if choice == CollaborationMode::Deliver { native.read(cx).collaboration_plan()? } else { None };
         let editor = source.message_editor.clone();
         let original = editor.read(cx).text(cx);
-        let task = task_text(&original).to_owned();
+        let task = original.trim_start().to_owned();
         ensure!(!task.trim().is_empty(), "请填写任务");
         if let Some(plan) = plan { context.push(format!("Approved plan:\n{plan}")); }
         ensure!(inherit_history || !round.previous.is_empty() || !context.is_empty() || !["按刚才", "按照刚才", "上面的方案", "前面的方案"].iter().any(|phrase| task.contains(phrase)), "请选择任务所需的历史消息或填写完整要求");
@@ -1933,17 +1867,13 @@ fn projfs_restart_notice_survives_an_unsupported_probe(cx: &mut App) {
 
 #[cfg(test)]
 #[test]
-fn test_collaboration_mode_keeps_single_requests_separate_from_preferences() -> Result<()> {
+fn test_collaboration_mode_preferences() -> Result<()> {
     let saved: TeamSettings = serde_json::from_str(r#"{"enabled":true}"#)?;
-    let local = Path::new("project");
-    let input = input_root("current-session");
-    assert_ne!(input, input_root("other-session"));
-    assert_eq!(request_mode(Some(&saved), local), CollaborationMode::Deliver);
-    assert_eq!(request_mode(None, local), CollaborationMode::Deliver);
-    assert_eq!(request_mode(None, &input), CollaborationMode::Investigate);
+    assert_ne!(input_root("current-session"), input_root("other-session"));
+    assert_eq!(saved.mode, CollaborationMode::Deliver);
     let analysis = TeamSettings { mode: CollaborationMode::Investigate, ..saved };
     let restored: TeamSettings = serde_json::from_str(&serde_json::to_string(&analysis)?)?;
-    assert_eq!(request_mode(Some(&restored), local), CollaborationMode::Investigate);
+    assert_eq!(restored.mode, CollaborationMode::Investigate);
     Ok(())
 }
 
@@ -2095,7 +2025,7 @@ impl Launch {
                 if sizes.is_empty() {
                     content = vec![self.task.clone().into()];
                 } else if let Some(acp::ContentBlock::Text(first)) = content.iter_mut().find(|block| matches!(block, acp::ContentBlock::Text(_))) {
-                    first.text = task_text(&first.text).to_owned();
+                    first.text = first.text.trim_start().to_owned();
                 }
                 None
             }
@@ -2147,14 +2077,12 @@ impl Launch {
                 parent.validate_prompt_content(&prompt)?;
                 if let LaunchOrigin::Draft(original, draft) = self.origin {
                     let editor = source.message_editor.clone();
-                    ensure!(draft_root(source, cx) == Some(&self.root)
-                        && editor.read(cx).text(cx) == original
+                    ensure!(editor.read(cx).text(cx) == original
                         && !editor.read(cx).editor().read(cx).read_only(cx)
                         && editor.read(cx).draft_content_blocks_snapshot(cx) == draft, "草稿已改变，请重新发送");
-                    source.team_draft_root = None;
                     editor.update(cx, |editor, cx| editor.clear(window, cx));
-                    if let Some(id) = self.round.thread_id
-                        && let Some(mode) = cx.default_global::<TeamModes>().settings.get_mut(&id)
+                    let id = self.round.thread_id;
+                    if let Some(mode) = cx.default_global::<TeamModes>().settings.get_mut(&id)
                         && mode.shared.take().is_some()
                     {
                         mode.reselect = false;
@@ -2193,18 +2121,15 @@ impl Launch {
             Ok(())
         })??;
         let models = self.models.iter().map(|model| model.id.to_string()).collect::<Vec<_>>();
-        let persistent = self.round.thread_id.is_some();
-        let link = if persistent {
-            Some(owner.read_with(cx, |thread, _| RoundLink::new(thread, self.root.clone(), &self.files,
-                models.clone(), self.round.previous))??)
-        } else { None };
+        let link = owner.read_with(cx, |thread, _| RoundLink::new(thread, self.root.clone(), &self.files,
+            models.clone(), self.round.previous))??;
         let stop = control.clone();
         let files = self.files;
-        let run = cx.background_spawn(async move { Run::start_round(self.root, files, self.task, models, stop, link) }).await?;
+        let run = cx.background_spawn(async move { Run::start_round(self.root, files, self.task, models, stop, Some(link)) }).await?;
         let mut workers = Vec::new();
         let result: Result<()> = async {
         view.update(cx, |view, cx| {
-            if persistent && run.previous_rounds().is_empty()
+            if run.previous_rounds().is_empty()
                 && let Some(source) = view.owner.upgrade()
                 && let Some(workspace) = source.read(cx).workspace.upgrade()
             {
@@ -2743,7 +2668,7 @@ impl CollaborationView {
         self.waiting.clear();
         self.worker_sessions.clear();
         let session = self.session.clone();
-        let thread_id = launch.round.thread_id;
+        let id = launch.round.thread_id;
         let window = launch.window;
         let connection = launch.connection.clone();
         let project = launch.root.clone();
@@ -2798,7 +2723,7 @@ impl CollaborationView {
                         });
                     }).log_err();
                 }
-                if let (Some(id), Some(run)) = (thread_id, run.as_ref())
+                if let Some(run) = run.as_ref()
                     && let Some(thread) = connection.thread(parent.read(cx).session_id(), cx)
                     && thread.read(cx).collaboration_rounds(&project).next().is_some_and(|latest| latest.id() == run.snapshot().id)
                     && let Some(mode) = cx.default_global::<TeamModes>().settings.get_mut(&id)

@@ -187,19 +187,6 @@ impl From<&Skill> for NativeAvailableSkill {
 }
 
 pub const COMPACT_COMMAND_NAME: &str = "compact";
-pub const TEAM_COMMAND_NAME: &str = "team";
-
-fn team_command() -> acp_v2::AvailableCommand {
-    acp_v2::AvailableCommand::Command(
-        acp_v2::Command::new(TEAM_COMMAND_NAME, "配置并启动独立的协作团队")
-            .input(acp_v2::AvailableCommandInput::Text(
-                acp_v2::TextCommandInput::new("<协作任务>"),
-            ))
-            .meta(acp_thread::meta_with_command_category(
-                acp_thread::CommandCategory::Native,
-            )),
-    )
-}
 
 /// Returns the set of MCP prompt names that must be server-qualified
 /// (`/<server>.<name>`) to stay unambiguous in the slash-command popup: names
@@ -1858,7 +1845,7 @@ impl NativeAgent {
         // force-prefixed (`/<server>.compact`) and stays reachable: an
         // unqualified `/compact` always routes to the native command.
         let ambiguous_prompt_names = ambiguous_mcp_prompt_names(
-            [COMPACT_COMMAND_NAME, GOAL_COMMAND_NAME, TEAM_COMMAND_NAME],
+            [COMPACT_COMMAND_NAME, GOAL_COMMAND_NAME],
             registry.prompts().map(|p| p.prompt.name.as_str()),
         );
 
@@ -1896,7 +1883,7 @@ impl NativeAgent {
             Some(acp_v2::AvailableCommand::Command(command))
         });
 
-        [compact_command, goal_command, team_command()]
+        [compact_command, goal_command]
             .into_iter()
             .chain(mcp_commands)
             .collect()
@@ -6686,7 +6673,6 @@ mod internal_tests {
                                 acp_thread::CommandCategory::Native,
                             ))
                     ),
-                    super::team_command(),
                 ],
             );
         });

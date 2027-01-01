@@ -16608,7 +16608,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_collaboration_edit_history_preserves_turns(cx: &mut TestAppContext) {
+    async fn test_regenerate_treats_former_team_command_as_text(cx: &mut TestAppContext) {
         let (conversation, native, provider, cx) = setup_native_thread(cx).await;
         add_to_workspace(conversation.clone(), cx);
         native.update(cx, |thread, cx| thread.set_title("test".into(), cx));
@@ -16624,21 +16624,20 @@ pub(crate) mod tests {
             provider.end_stream(&model, &request);
             cx.run_until_parked();
         }
-        let thread = view.read_with(cx, |view, cx| {
-            assert!(view.can_edit_user_message(0, cx));
-            view.thread.clone()
-        });
-        let before = thread.read_with(cx, |thread, _| thread.entries().len());
         let previous = view.read_with(cx, |view, cx| {
+            assert!(view.can_edit_user_message(0, cx));
             view.entry_view_state.read(cx).entry(0).expect("first turn")
                 .message_editor().expect("history editor").clone()
         });
-        previous.update_in(cx, |editor, window, cx| editor.set_text("/team update", window, cx));
+        let prompt = "/team update";
+        previous.update_in(cx, |editor, window, cx| editor.set_text(prompt, window, cx));
         view.update_in(cx, |view, window, cx| view.regenerate(0, previous, window, cx));
         cx.run_until_parked();
-        assert!(view.read_with(cx, |view, _| view.thread_error.is_some()));
-        assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), before);
-        assert!(provider.pending_completions_for(&model).is_empty());
+        assert!(view.read_with(cx, |view, _| view.thread_error.is_none()));
+        let request = provider.pending_completions_for(&model).pop().expect("resend");
+        assert!(request.messages.last().expect("prompt").string_contents().contains(prompt));
+        provider.end_stream(&model, &request);
+        cx.run_until_parked();
     }
 
     #[gpui::test]

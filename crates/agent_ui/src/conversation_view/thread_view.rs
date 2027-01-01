@@ -2677,8 +2677,6 @@ pub struct ThreadView {
     composer_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
     team_panel: PopoverMenuHandle<TeamPanel>,
     team_project_menu: PopoverMenuHandle<ContextMenu>,
-    pub(crate) team_project_target: TeamProjectTarget,
-    pub(crate) team_draft_root: Option<PathBuf>,
     pub(crate) team_capabilities: collaboration_view::Capabilities,
     pub(crate) team_retry: Option<(SubmissionId, collaboration_view::Retry)>,
     pub editing_message: Option<usize>,
@@ -3414,8 +3412,6 @@ impl ThreadView {
             composer_bounds: Rc::default(),
             team_panel: PopoverMenuHandle::default(),
             team_project_menu: PopoverMenuHandle::default(),
-            team_project_target: TeamProjectTarget::Draft,
-            team_draft_root: None,
             team_capabilities: collaboration_view::Capabilities::default(),
             team_retry: None,
             editing_message: None,
@@ -3968,11 +3964,7 @@ impl ThreadView {
             MessageEditorEvent::LostFocus => {}
             MessageEditorEvent::SlashAutocompleteOpened => {}
             MessageEditorEvent::InputAttempted { .. } => {}
-            MessageEditorEvent::Edited => {
-                if self.team_draft_root.take().is_some() {
-                    cx.notify();
-                }
-            }
+            MessageEditorEvent::Edited => {}
         }
     }
 
@@ -5045,8 +5037,6 @@ impl ThreadView {
         }
         if target.is_activation() {
             self.update_message_placeholder(&self.agent_display_name, window, cx);
-        }
-        if target != TeamProjectTarget::Settings {
             self.message_editor.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -5092,11 +5082,6 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn is_team_command(&self, editor: &Entity<MessageEditor>, cx: &App) -> bool {
-        self.as_native_connection(cx).is_some()
-            && editor.read(cx).text(cx).split_whitespace().next() == Some("/team")
-    }
-
     fn open_team(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if collaboration_view::is_active(&self.session_id.0, cx) {
             if let Err(error) = collaboration_view::show_active(self, window, cx) {
@@ -5115,14 +5100,9 @@ impl ThreadView {
         } else if let Some(root) = collaboration_view::default_root(self, cx).cloned() {
             self.select_team_project(root, TeamProjectTarget::Activate, window, cx);
         } else {
-            self.open_team_projects(TeamProjectTarget::Activate, window, cx);
+            let projects = self.team_project_menu.clone();
+            window.defer(cx, move |window, cx| projects.show(window, cx));
         }
-    }
-
-    fn open_team_projects(&mut self, target: TeamProjectTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.team_project_target = target;
-        let projects = self.team_project_menu.clone();
-        window.defer(cx, move |window, cx| projects.show(window, cx));
     }
 
     fn team_settings_menu(
@@ -5152,18 +5132,10 @@ impl ThreadView {
 
     fn try_send_team(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let run = match team_input(self, cx) {
-            None if !self.is_team_command(&self.message_editor, cx) => return false,
-            None | Some(TeamInput::Configure) => {
+            None => return false,
+            Some(TeamInput::Configure) => {
                 if !self.team_panel.is_deployed() && !self.team_project_menu.is_deployed() {
                     self.open_team(window, cx);
-                }
-                return true;
-            }
-            Some(TeamInput::SelectProject) => {
-                if let Some(reason) = self.team_unavailable_reason(cx) {
-                    self.handle_thread_error(anyhow!("{reason}，草稿已保留"), cx);
-                } else if !self.team_project_menu.is_deployed() {
-                    self.open_team_projects(TeamProjectTarget::Draft, window, cx);
                 }
                 return true;
             }
@@ -5214,7 +5186,7 @@ impl ThreadView {
         cx.emit(AcpThreadViewEvent::Interacted);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let request = collaboration_view::task_text(&text).to_owned();
+            let request = text.trim_start().to_owned();
             let result = cx.background_spawn(async move { run.update(request) }).await;
             this.update_in(cx, |this, window, cx| {
                 this.is_sending_team_update = false;
@@ -5402,14 +5374,6 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_team_command(&message_editor, cx) {
-            if message_editor == self.message_editor {
-                self.try_send_team(window, cx);
-            } else {
-                self.handle_thread_error(anyhow!("请在主输入框中使用 /team，原消息和文件已保留"), cx);
-            }
-            return;
-        }
         if self.is_local_draft {
             self.send_local_draft(message_editor, window, cx);
             return;
@@ -5863,14 +5827,9 @@ impl ThreadView {
         .detach();
     }
 
-    fn history_resend_blocker(&self, editor: &Entity<MessageEditor>, cx: &App) -> Option<&'static str> {
-        if self.team_selected(cx) {
-            Some("请在主输入框发送协作任务，或退出 Team 后重发历史消息")
-        } else if self.is_team_command(editor, cx) {
-            Some("请在主输入框中使用 /team")
-        } else {
-            None
-        }
+    fn history_resend_blocker(&self, cx: &App) -> Option<&'static str> {
+        self.team_selected(cx)
+            .then_some("请在主输入框发送协作任务，或退出 Team 后重发历史消息")
     }
 
     pub fn regenerate(
@@ -5883,7 +5842,7 @@ impl ThreadView {
         if self.send_pending() || !self.can_edit_user_message(entry_ix, cx) {
             return;
         }
-        if let Some(reason) = self.history_resend_blocker(&message_editor, cx) {
+        if let Some(reason) = self.history_resend_blocker(cx) {
             self.handle_thread_error(anyhow!("{reason}，原消息和文件已保留"), cx);
             return;
         }
@@ -9526,17 +9485,7 @@ impl ThreadView {
                                     .pr_2p5()
                                     .when_some(target, |column, target| {
                                         let hint = match target {
-                                            TeamInput::Start => {
-                                                let Some(root) = self.team_draft_root.as_deref() else { return column };
-                                                return column.child(h_flex().gap_1()
-                                                    .child(Label::new(if agent::collaboration::is_input_root(root) { "本次共享协作" } else { "本次协作项目" }).size(LabelSize::Small))
-                                                    .child(collaboration_view::project_button(Some(root))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.open_team_projects(TeamProjectTarget::Draft, window, cx);
-                                                        }))));
-                                            }
-                                            TeamInput::Configure => return column,
-                                            TeamInput::SelectProject => "请选择本次协作的目标项目".to_owned(),
+                                            TeamInput::Start | TeamInput::Configure => return column,
                                             TeamInput::Continue(number) => format!("继续协作 · 第 {number} 轮"),
                                             TeamInput::Blocked(_) if self.message_editor.read(cx).is_empty(cx) => return column,
                                             TeamInput::Blocked(reason) => reason.to_owned(),
@@ -9689,7 +9638,7 @@ impl ThreadView {
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element();
         }
-        let blocker = self.history_resend_blocker(&editor, cx);
+        let blocker = self.history_resend_blocker(cx);
         let disabled = blocker.is_some() || self.send_pending() || editor.read(cx).is_empty(cx);
         h_flex()
             .id(("resend-message", entry_ix))
