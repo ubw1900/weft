@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> Remove this line to confirm you've reviewed this PR before submitting.
-
 <div align="center">
 
 <img src="crates/zed/resources/app-icon@2x.png" alt="Weft Logo" width="108" height="108" />
