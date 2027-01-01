@@ -708,6 +708,7 @@ impl WgpuRendererCore {
             format: wgpu::TextureFormat::Rgba32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let capacity = u64::from(width) * u64::from(height) * INSTANCE_TEXTURE_TEXEL_SIZE;
@@ -1339,7 +1340,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<()> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "无效的渲染目标尺寸: {size:?}"
@@ -1379,7 +1380,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<()> {
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1556,11 +1557,10 @@ impl WgpuRendererCore {
             }
         }
 
-        let submission = self
-            .resources()
+        self.resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
-        Ok(submission)
+        Ok(())
     }
 
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
@@ -1593,6 +1593,7 @@ impl WgpuRendererCore {
                 format: DEPTH_FORMAT,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.depth_texture = Some(DepthTexture { texture, view });
@@ -2347,6 +2348,7 @@ impl WgpuHeadlessRenderer {
                 format: self.core.target_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.render_target = Some(HeadlessRenderTarget { texture, view });
@@ -2377,9 +2379,7 @@ impl WgpuHeadlessRenderer {
             .ok_or_else(|| anyhow::anyhow!("无头渲染目标未创建"))?
             .view
             .clone();
-        self.core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
-        Ok(())
+        self.core.render_frame(scene, &view, size, wgpu::Color::BLACK)
     }
 
     /// Copies the current render target back to the CPU. Dimensions come from the
@@ -2460,7 +2460,7 @@ impl WgpuHeadlessRenderer {
             .resources
             .device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(std::time::Duration::from_secs(30)),
             })
             .map_err(|error| anyhow::anyhow!("等待无头渲染失败: {error}"))?;
